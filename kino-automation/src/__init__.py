@@ -1,0 +1,1 @@
+"""Kino automation package."""
