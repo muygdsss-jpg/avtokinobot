@@ -39,6 +39,7 @@ from src.pipeline import (
     parse_download_options,
 )
 from src.userbot_client import UserbotPool
+from src.version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +288,8 @@ def create_router(
                 "🛠 <b>Buyruqlar (<code>/</code> bossangiz ro'yxat chiqadi):</b>\n"
                 "• /connect | /accounts | /delaccount — akkaunt bog'lash\n"
                 "• /addadmin | /deladmin | /admins — adminlar\n"
-                "• /mode | /quality | /setcode | /search | /stats"
+                "• /mode | /quality | /setcode | /search | /stats\n\n"
+                f"🤖 Bot versiyasi: <b>v{__version__}</b>"
             )
             return
 
@@ -297,7 +299,8 @@ def create_router(
             "1️⃣ Kanaldagi kino yoki serial postlari ostidagi <b>«🎬 Tomosha qilish»</b> tugmasini bosing.\n"
             "2️⃣ Yoki shu yerga kino <b>kodini</b> (masalan: <code>1032</code>) yozib yuboring.\n"
             "3️⃣ Yoki kino <b>nomini</b> yozib bazadan qidiring.\n"
-            "4️⃣ Serial bo'lsa, chiqqan tugmalar orqali kerakli <b>fasl va qismni</b> tanlang."
+            "4️⃣ Serial bo'lsa, chiqqan tugmalar orqali kerakli <b>fasl va qismni</b> tanlang.\n\n"
+            f"🤖 Bot versiyasi: <b>v{__version__}</b>"
         )
 
     @router.message(Command("cancel"), F.chat.type == "private")
@@ -508,7 +511,8 @@ def create_router(
             f"✅ Kanalga joylanganlar: <b>{stats['jobs_published']}</b>\n"
             f"👥 Ulangan akkauntlar: <b>{pool_count} ta</b> (~{pool_count * 12}/kun)\n"
             f"📅 Bugun jami olingan: <b>{daily_used}</b>\n"
-            f"🔢 Keyingi kod: <code>{next_code}</code>"
+            f"🔢 Keyingi kod: <code>{next_code}</code>\n"
+            f"🤖 Versiya: <b>v{__version__}</b>"
         )
 
     @router.message(Command("search"), F.chat.type == "private")
