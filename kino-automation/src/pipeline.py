@@ -356,121 +356,151 @@ class MoviePipeline:
             )
         except Exception as exc:
             logger.debug("Could not edit group status message %s: %s", message_id, exc)
+async def process_incoming_clip(
+    self,
+    *,
+    job: JobRecord,
+    file_size: int | None,
+    status_message_id: int | None = None,
+) -> None:
+    """Download clip -> identify with Gemini -> announce title -> search Asilmedia."""
+    temp_file = self.settings.temp_dir / f"clip_{job.id}_{job.file_unique_id}.mp4"
+    try:
+        clip_path = await self._download_clip(
+            file_id=job.clip_file_id,
+            file_size=file_size,
+            group_chat_id=job.group_chat_id,
+            group_message_id=job.group_message_id,
+            dest_path=temp_file,
+        )
 
-    async def process_incoming_clip(
-        self,
-        *,
-        job: JobRecord,
-        file_size: int | None,
-        status_message_id: int | None = None,
-    ) -> None:
-        """Download clip -> Gemini identify -> Asilmedia search -> Admin review or Auto publish."""
-        temp_file = self.settings.temp_dir / f"clip_{job.id}_{job.file_unique_id}.mp4"
-        try:
-            clip_path = await self._download_clip(
-                file_id=job.clip_file_id,
-                file_size=file_size,
-                group_chat_id=job.group_chat_id,
-                group_message_id=job.group_message_id,
-                dest_path=temp_file,
-            )
+        identification = await self.gemini.identify_movie(clip_path)
 
-            identification = await self.gemini.identify_movie(clip_path)
-            if not identification.is_movie_clip:
-                await self.db.update_job(
-                    job.id,
-                    status="rejected",
-                    gemini_data=identification.model_dump(),
-                    error_message="Gemini determined this is not a movie clip.",
-                )
-                await self._update_group_status(
-                    job.group_chat_id,
-                    status_message_id,
-                    "ℹ️ Ushbu video kino yoki serial lavhasiga o'xshamaydi.",
-                )
-                logger.info("Job #%s skipped: not a movie clip.", job.id)
-                return
-
-            queries = [
-                q
-                for q in [
+        title = next(
+            (
+                value.strip()
+                for value in (
                     identification.title_uz,
                     identification.title_en,
                     identification.title_ru,
-                    *identification.search_queries,
-                ]
-                if q and q.strip()
-            ]
-            results = await self.asilmedia.search_movies(
-                queries=queries,
-                preferred_year=identification.year,
-                limit=3,
-            )
-            asilmedia_payload = {
-                "queries": queries,
-                "results": [
-                    {
-                        "movie_id": r.movie_id,
-                        "title": r.title,
-                        "url": r.url,
-                        "year": r.year,
-                        "score": r.score,
-                    }
-                    for r in results
-                ],
-            }
+                )
+                if value and value.strip()
+            ),
+            "",
+        )
 
-            if self.work_mode == "auto":
-                await self.db.update_job(
-                    job.id,
-                    status="processing",
-                    gemini_data=identification.model_dump(),
-                    asilmedia_data=asilmedia_payload,
-                )
-                await self.publish_from_job(
-                    job.id,
-                    result_index=0 if results else None,
-                    use_bot_query_fallback=not bool(results),
-                )
-                await self._update_group_status(
-                    job.group_chat_id,
-                    status_message_id,
-                    f"✅ <b>{html.escape(_safe_title(identification))}</b> topildi va kanalga joylandi!",
-                )
-                return
-
+        # Gemini kino lavhasini tasdiqlamasa yoki nom qaytarmasa,
+        # Asilmedia qidiruvini boshlamaymiz va adminlarga xabar beramiz.
+        if not identification.is_movie_clip or not title:
+            error_text = "Gemini kino nomini aniqlay olmadi."
             await self.db.update_job(
                 job.id,
-                status="awaiting_approval",
+                status="failed",
+                gemini_data=identification.model_dump(),
+                error_message=error_text,
+            )
+            await self._update_group_status(
+                job.group_chat_id,
+                status_message_id,
+                "⚠️ Kino nomini aniqlab bo‘lmadi. "
+                "Admin bilan bog‘laning yoki kuting — admin o‘zi qidirishni boshlaydi.",
+            )
+            await self._notify_admins(
+                f"⚠️ <b>Kino nomini aniqlab bo‘lmadi</b> (#{job.id}).\n"
+                "Admin kino nomini qo‘lda kiritishi yoki tahlilni qayta boshlashi mumkin:",
+                reply_markup=build_job_error_keyboard(job.id),
+            )
+            logger.info("Job #%s: Gemini could not identify a movie title.", job.id)
+            return
+
+        # Asilmedia qidiruvidan OLDIN guruhdagi xabarni kino nomiga almashtiramiz.
+        await self._update_group_status(
+            job.group_chat_id,
+            status_message_id,
+            f"🎬 <b>Kino nomi:</b> {html.escape(_safe_title(identification))}\n"
+            "⏳ Tez orada yuklab beriladi.",
+        )
+
+        queries = [
+            q.strip()
+            for q in [
+                identification.title_uz,
+                identification.title_en,
+                identification.title_ru,
+                *identification.search_queries,
+            ]
+            if q and q.strip()
+        ]
+        results = await self.asilmedia.search_movies(
+            queries=queries,
+            preferred_year=identification.year,
+            limit=3,
+        )
+        asilmedia_payload = {
+            "queries": queries,
+            "results": [
+                {
+                    "movie_id": r.movie_id,
+                    "title": r.title,
+                    "url": r.url,
+                    "year": r.year,
+                    "score": r.score,
+                }
+                for r in results
+            ],
+        }
+
+        if self.work_mode == "auto":
+            await self.db.update_job(
+                job.id,
+                status="processing",
                 gemini_data=identification.model_dump(),
                 asilmedia_data=asilmedia_payload,
             )
-            await self.send_admin_review(job.id, identification, results)
+            await self.publish_from_job(
+                job.id,
+                result_index=0 if results else None,
+                use_bot_query_fallback=not bool(results),
+            )
             await self._update_group_status(
                 job.group_chat_id,
                 status_message_id,
-                f"🎬 Taxminiy kino: <b>{html.escape(_safe_title(identification))}</b>\n⏳ Adminga tasdiqlash uchun yuborildi.",
+                f"✅ <b>{html.escape(_safe_title(identification))}</b> "
+                "topildi va kanalga joylandi!",
             )
-        except Exception as exc:
-            logger.exception("Failed processing job #%s", job.id)
-            await self.db.update_job(job.id, status="failed", error_message=str(exc))
-            await self._update_group_status(
-                job.group_chat_id,
-                status_message_id,
-                "⚠️ Videoni aniqlashda xatolik yuz berdi, adminga xabar yuborildi.",
-            )
-            await self._notify_admins(
-                f"❌ Lavhani qayta ishlashda xatolik (#{job.id}):\n"
-                f"<code>{html.escape(str(exc)[:600])}</code>\n\n"
-                "Pastdagi tugmalar orqali qayta urinib ko'rishingiz yoki kino nomini qo'lda kiritishingiz mumkin:",
-                reply_markup=build_job_error_keyboard(job.id),
-            )
-        finally:
-            if temp_file.exists():
-                try:
-                    temp_file.unlink()
-                except OSError:
-                    pass
+            return
+
+        await self.db.update_job(
+            job.id,
+            status="awaiting_approval",
+            gemini_data=identification.model_dump(),
+            asilmedia_data=asilmedia_payload,
+        )
+        await self.send_admin_review(job.id, identification, results)
+
+        # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
+        # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
+    except Exception as exc:
+        logger.exception("Failed processing job #%s", job.id)
+        await self.db.update_job(job.id, status="failed", error_message=str(exc))
+        await self._update_group_status(
+            job.group_chat_id,
+            status_message_id,
+            "⚠️ Videoni aniqlashda xatolik yuz berdi, adminga xabar yuborildi.",
+        )
+        await self._notify_admins(
+            f"❌ Lavhani qayta ishlashda xatolik (#{job.id}):\n"
+            f"<code>{html.escape(str(exc)[:600])}</code>\n\n"
+            "Pastdagi tugmalar orqali qayta urinib ko‘rishingiz yoki kino nomini "
+            "qo‘lda kiritishingiz mumkin:",
+            reply_markup=build_job_error_keyboard(job.id),
+        )
+    finally:
+        if temp_file.exists():
+            try:
+                temp_file.unlink()
+            except OSError:
+                pass
 
     async def send_admin_review(
         self,
