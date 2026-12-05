@@ -89,6 +89,22 @@ def _truncate_plain(text: str, limit: int) -> str:
     return text[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _asilmedia_payload(queries: list[str], results: list[AsilmediaSearchResult]) -> dict[str, Any]:
+    return {
+        "queries": queries,
+        "results": [
+            {
+                "movie_id": r.movie_id,
+                "title": r.title,
+                "url": r.url,
+                "year": r.year,
+                "score": r.score,
+            }
+            for r in results
+        ],
+    }
+
+
 def build_channel_caption(
     title: str,
     description_uz: str,
@@ -318,25 +334,13 @@ class MoviePipeline:
             group_message_id=0,
             sender_id=admin_id,
         )
-        assert job is not None
-        asilmedia_payload = {
-            "queries": [clean_name],
-            "results": [
-                {
-                    "movie_id": r.movie_id,
-                    "title": r.title,
-                    "url": r.url,
-                    "year": r.year,
-                    "score": r.score,
-                }
-                for r in results
-            ],
-        }
+        if job is None:
+            raise RuntimeError("Job yaratib bo'lmadi")
         await self.db.update_job(
             job.id,
             status="awaiting_approval",
             gemini_data=identification.model_dump(),
-            asilmedia_data=asilmedia_payload,
+            asilmedia_data=_asilmedia_payload([clean_name], results),
         )
         return job.id, identification, results
 
@@ -356,151 +360,140 @@ class MoviePipeline:
             )
         except Exception as exc:
             logger.debug("Could not edit group status message %s: %s", message_id, exc)
-async def process_incoming_clip(
-    self,
-    *,
-    job: JobRecord,
-    file_size: int | None,
-    status_message_id: int | None = None,
-) -> None:
-    """Download clip -> identify with Gemini -> announce title -> search Asilmedia."""
-    temp_file = self.settings.temp_dir / f"clip_{job.id}_{job.file_unique_id}.mp4"
-    try:
-        clip_path = await self._download_clip(
-            file_id=job.clip_file_id,
-            file_size=file_size,
-            group_chat_id=job.group_chat_id,
-            group_message_id=job.group_message_id,
-            dest_path=temp_file,
-        )
 
-        identification = await self.gemini.identify_movie(clip_path)
+    async def process_incoming_clip(
+        self,
+        *,
+        job: JobRecord,
+        file_size: int | None,
+        status_message_id: int | None = None,
+    ) -> None:
+        """Download clip -> identify with Gemini -> announce title -> search Asilmedia."""
+        temp_file = self.settings.temp_dir / f"clip_{job.id}_{job.file_unique_id}.mp4"
+        try:
+            clip_path = await self._download_clip(
+                file_id=job.clip_file_id,
+                file_size=file_size,
+                group_chat_id=job.group_chat_id,
+                group_message_id=job.group_message_id,
+                dest_path=temp_file,
+            )
 
-        title = next(
-            (
-                value.strip()
-                for value in (
+            identification = await self.gemini.identify_movie(clip_path)
+
+            title = next(
+                (
+                    value.strip()
+                    for value in (
+                        identification.title_uz,
+                        identification.title_en,
+                        identification.title_ru,
+                    )
+                    if value and value.strip()
+                ),
+                "",
+            )
+
+            # Gemini kino lavhasini tasdiqlamasa yoki nom qaytarmasa,
+            # Asilmedia qidiruvini boshlamaymiz va adminlarga xabar beramiz.
+            if not identification.is_movie_clip or not title:
+                error_text = "Gemini kino nomini aniqlay olmadi."
+                await self.db.update_job(
+                    job.id,
+                    status="failed",
+                    gemini_data=identification.model_dump(),
+                    error_message=error_text,
+                )
+                await self._update_group_status(
+                    job.group_chat_id,
+                    status_message_id,
+                    "⚠️ Kino nomini aniqlab bo‘lmadi. "
+                    "Admin bilan bog‘laning yoki kuting — admin o‘zi qidirishni boshlaydi.",
+                )
+                await self._notify_admins(
+                    f"⚠️ <b>Kino nomini aniqlab bo‘lmadi</b> (#{job.id}).\n"
+                    "Admin kino nomini qo‘lda kiritishi yoki tahlilni qayta boshlashi mumkin:",
+                    reply_markup=build_job_error_keyboard(job.id),
+                )
+                logger.info("Job #%s: Gemini could not identify a movie title.", job.id)
+                return
+
+            # Asilmedia qidiruvidan OLDIN guruhdagi xabarni kino nomiga almashtiramiz.
+            await self._update_group_status(
+                job.group_chat_id,
+                status_message_id,
+                f"🎬 <b>Kino nomi:</b> {html.escape(_safe_title(identification))}\n"
+                "⏳ Tez orada yuklab beriladi.",
+            )
+
+            queries = [
+                q.strip()
+                for q in [
                     identification.title_uz,
                     identification.title_en,
                     identification.title_ru,
-                )
-                if value and value.strip()
-            ),
-            "",
-        )
-
-        # Gemini kino lavhasini tasdiqlamasa yoki nom qaytarmasa,
-        # Asilmedia qidiruvini boshlamaymiz va adminlarga xabar beramiz.
-        if not identification.is_movie_clip or not title:
-            error_text = "Gemini kino nomini aniqlay olmadi."
-            await self.db.update_job(
-                job.id,
-                status="failed",
-                gemini_data=identification.model_dump(),
-                error_message=error_text,
-            )
-            await self._update_group_status(
-                job.group_chat_id,
-                status_message_id,
-                "⚠️ Kino nomini aniqlab bo‘lmadi. "
-                "Admin bilan bog‘laning yoki kuting — admin o‘zi qidirishni boshlaydi.",
-            )
-            await self._notify_admins(
-                f"⚠️ <b>Kino nomini aniqlab bo‘lmadi</b> (#{job.id}).\n"
-                "Admin kino nomini qo‘lda kiritishi yoki tahlilni qayta boshlashi mumkin:",
-                reply_markup=build_job_error_keyboard(job.id),
-            )
-            logger.info("Job #%s: Gemini could not identify a movie title.", job.id)
-            return
-
-        # Asilmedia qidiruvidan OLDIN guruhdagi xabarni kino nomiga almashtiramiz.
-        await self._update_group_status(
-            job.group_chat_id,
-            status_message_id,
-            f"🎬 <b>Kino nomi:</b> {html.escape(_safe_title(identification))}\n"
-            "⏳ Tez orada yuklab beriladi.",
-        )
-
-        queries = [
-            q.strip()
-            for q in [
-                identification.title_uz,
-                identification.title_en,
-                identification.title_ru,
-                *identification.search_queries,
+                    *identification.search_queries,
+                ]
+                if q and q.strip()
             ]
-            if q and q.strip()
-        ]
-        results = await self.asilmedia.search_movies(
-            queries=queries,
-            preferred_year=identification.year,
-            limit=3,
-        )
-        asilmedia_payload = {
-            "queries": queries,
-            "results": [
-                {
-                    "movie_id": r.movie_id,
-                    "title": r.title,
-                    "url": r.url,
-                    "year": r.year,
-                    "score": r.score,
-                }
-                for r in results
-            ],
-        }
+            results = await self.asilmedia.search_movies(
+                queries=queries,
+                preferred_year=identification.year,
+                limit=3,
+            )
+            asilmedia_payload = _asilmedia_payload(queries, results)
 
-        if self.work_mode == "auto":
+            if self.work_mode == "auto":
+                await self.db.update_job(
+                    job.id,
+                    status="processing",
+                    gemini_data=identification.model_dump(),
+                    asilmedia_data=asilmedia_payload,
+                )
+                await self.publish_from_job(
+                    job.id,
+                    result_index=0 if results else None,
+                    use_bot_query_fallback=not bool(results),
+                )
+                await self._update_group_status(
+                    job.group_chat_id,
+                    status_message_id,
+                    f"✅ <b>{html.escape(_safe_title(identification))}</b> "
+                    "topildi va kanalga joylandi!",
+                )
+                return
+
             await self.db.update_job(
                 job.id,
-                status="processing",
+                status="awaiting_approval",
                 gemini_data=identification.model_dump(),
                 asilmedia_data=asilmedia_payload,
             )
-            await self.publish_from_job(
-                job.id,
-                result_index=0 if results else None,
-                use_bot_query_fallback=not bool(results),
-            )
+            await self.send_admin_review(job.id, identification, results)
+
+            # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
+            # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
+        except Exception as exc:
+            logger.exception("Failed processing job #%s", job.id)
+            await self.db.update_job(job.id, status="failed", error_message=str(exc))
             await self._update_group_status(
                 job.group_chat_id,
                 status_message_id,
-                f"✅ <b>{html.escape(_safe_title(identification))}</b> "
-                "topildi va kanalga joylandi!",
+                "⚠️ Videoni aniqlashda xatolik yuz berdi, adminga xabar yuborildi.",
             )
-            return
-
-        await self.db.update_job(
-            job.id,
-            status="awaiting_approval",
-            gemini_data=identification.model_dump(),
-            asilmedia_data=asilmedia_payload,
-        )
-        await self.send_admin_review(job.id, identification, results)
-
-        # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
-        # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
-    except Exception as exc:
-        logger.exception("Failed processing job #%s", job.id)
-        await self.db.update_job(job.id, status="failed", error_message=str(exc))
-        await self._update_group_status(
-            job.group_chat_id,
-            status_message_id,
-            "⚠️ Videoni aniqlashda xatolik yuz berdi, adminga xabar yuborildi.",
-        )
-        await self._notify_admins(
-            f"❌ Lavhani qayta ishlashda xatolik (#{job.id}):\n"
-            f"<code>{html.escape(str(exc)[:600])}</code>\n\n"
-            "Pastdagi tugmalar orqali qayta urinib ko‘rishingiz yoki kino nomini "
-            "qo‘lda kiritishingiz mumkin:",
-            reply_markup=build_job_error_keyboard(job.id),
-        )
-    finally:
-        if temp_file.exists():
-            try:
-                temp_file.unlink()
-            except OSError:
-                pass
+            await self._notify_admins(
+                f"❌ Lavhani qayta ishlashda xatolik (#{job.id}):\n"
+                f"<code>{html.escape(str(exc)[:600])}</code>\n\n"
+                "Pastdagi tugmalar orqali qayta urinib ko‘rishingiz yoki kino nomini "
+                "qo‘lda kiritishingiz mumkin:",
+                reply_markup=build_job_error_keyboard(job.id),
+            )
+        finally:
+            if temp_file.exists():
+                try:
+                    temp_file.unlink()
+                except OSError:
+                    pass
 
     async def send_admin_review(
         self,
@@ -516,6 +509,7 @@ async def process_incoming_clip(
         next_code = await self.db.get_next_sequential_code(self.settings.next_movie_code)
         caption = build_admin_review_text(job_id, identification, results, search_url, next_code=next_code)
         keyboard = build_admin_review_keyboard(job_id, results)
+        fits_caption = len(caption) <= 1024
 
         for admin_id in await self.db.get_all_admin_ids(self.settings.admin_ids):
             try:
@@ -524,10 +518,10 @@ async def process_incoming_clip(
                         sent = await self.bot.send_video(
                             chat_id=admin_id,
                             video=job.clip_file_id,
-                            caption=caption[:1024] if len(caption) <= 1024 else f"🎥 <b>Kino tasdiqlash (#{job_id})</b>",
-                            reply_markup=keyboard if len(caption) <= 1024 else None,
+                            caption=caption if fits_caption else f"🎥 <b>Kino tasdiqlash (#{job_id})</b>",
+                            reply_markup=keyboard if fits_caption else None,
                         )
-                        if len(caption) > 1024:
+                        if not fits_caption:
                             sent = await self.bot.send_message(
                                 chat_id=admin_id,
                                 text=caption,
@@ -570,24 +564,11 @@ async def process_incoming_clip(
             search_queries=[clean_name],
             reasoning_uz="Admin tomonidan qo'lda kiritilgan nom.",
         )
-        asilmedia_payload = {
-            "queries": [clean_name],
-            "results": [
-                {
-                    "movie_id": r.movie_id,
-                    "title": r.title,
-                    "url": r.url,
-                    "year": r.year,
-                    "score": r.score,
-                }
-                for r in results
-            ],
-        }
         await self.db.update_job(
             job_id,
             status="awaiting_approval",
             gemini_data=identification.model_dump(),
-            asilmedia_data=asilmedia_payload,
+            asilmedia_data=_asilmedia_payload([clean_name], results),
             error_message="",
         )
         return identification, results
@@ -604,20 +585,11 @@ async def process_incoming_clip(
             preferred_year=identification.year,
             limit=3,
         )
-        asilmedia_payload = {
-            "queries": [custom_query],
-            "results": [
-                {
-                    "movie_id": r.movie_id,
-                    "title": r.title,
-                    "url": r.url,
-                    "year": r.year,
-                    "score": r.score,
-                }
-                for r in results
-            ],
-        }
-        await self.db.update_job(job_id, asilmedia_data=asilmedia_payload, status="awaiting_approval")
+        await self.db.update_job(
+            job_id,
+            asilmedia_data=_asilmedia_payload([custom_query], results),
+            status="awaiting_approval",
+        )
         return identification, results
 
     async def _maybe_upload_to_public_bot(
@@ -710,6 +682,8 @@ async def process_incoming_clip(
                         episode_end=opts.episode_end,
                         base_title=movie_title,
                     )
+                    if not saved_episodes:
+                        raise RuntimeError("Hech bir qism yuklab olinmadi")
                     first_msg_id = saved_episodes[0][1]
                     explicit_code = await self._maybe_upload_to_public_bot(
                         storage_message_id=first_msg_id,
@@ -776,17 +750,15 @@ async def process_incoming_clip(
             if (selected_result and not job.clip_file_id)
             else _safe_title(identification)
         )
+        movie_code = movie_record.code if movie_record else None
         caption = build_channel_caption(
             title=display_title,
             description_uz=identification.description_uz,
-            movie_code=movie_record.code if movie_record else None,
+            movie_code=movie_code,
             bot_username=channel_bot,
         )
-        reply_markup = (
-            build_channel_keyboard(movie_record.code, channel_bot)
-            if movie_record
-            else None
-        )
+        # Kod bo'lmasa "?start=None" havolali tugma yaratmaymiz.
+        reply_markup = build_channel_keyboard(movie_code, channel_bot) if movie_code else None
 
         if post_to_channel:
             if job.clip_file_id:
@@ -823,7 +795,7 @@ async def process_incoming_clip(
         await self.db.update_job(
             job_id,
             status="published",
-            movie_code=movie_record.code if movie_record else None,
+            movie_code=movie_code,
         )
         return movie_record
 
@@ -898,6 +870,8 @@ async def process_incoming_clip(
             max_episodes=remaining,
             progress_callback=_on_progress,
         )
+        if not saved_episodes:
+            raise RuntimeError(stop_reason or "Hech bir qism yuklab olinmadi")
         await self.db.increment_daily_asilmedia_count(len(saved_episodes))
 
         first_msg_id = saved_episodes[0][2]
@@ -950,24 +924,26 @@ async def process_incoming_clip(
                 movie_code=movie_record.code,
                 bot_username=self.channel_bot_username,
             )
-            buttons = [
-                [
-                    InlineKeyboardButton(
-                        text=f"📺 Barcha qismlar ({len(saved_episodes)} ta)",
-                        url=f"https://t.me/{self.settings.bot_username}?start={movie_record.code}",
-                    )
-                ]
-            ]
-            if self.settings.public_bot_username:
-                buttons.append(
+            reply_markup: InlineKeyboardMarkup | None = None
+            if movie_record.code:
+                buttons = [
                     [
                         InlineKeyboardButton(
-                            text="🎬 Tomosha qilish (1-qism)",
-                            url=f"https://t.me/{self.channel_bot_username}?start={movie_record.code}",
+                            text=f"📺 Barcha qismlar ({len(saved_episodes)} ta)",
+                            url=f"https://t.me/{self.settings.bot_username}?start={movie_record.code}",
                         )
                     ]
-                )
-            reply_markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+                ]
+                if self.settings.public_bot_username:
+                    buttons.append(
+                        [
+                            InlineKeyboardButton(
+                                text="🎬 Tomosha qilish (1-qism)",
+                                url=f"https://t.me/{self.channel_bot_username}?start={movie_record.code}",
+                            )
+                        ]
+                    )
+                reply_markup = InlineKeyboardMarkup(inline_keyboard=buttons)
 
             if job.clip_file_id:
                 await self.bot.send_video(
