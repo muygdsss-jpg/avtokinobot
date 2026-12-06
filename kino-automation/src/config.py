@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     # Asilmediada topilmasa Google orqali o'zbekcha sahifa qidirish (.env: UZBEK_LINK_SEARCH=false bilan o'chiriladi)
     uzbek_link_search: bool = True
 
+    # Avto rejimda: nomi shu darajadan (0..1) o'xshash bo'lsagina admin tasdig'isiz yuklanadi (.env: AUTO_MATCH_THRESHOLD=0.85)
+    auto_match_threshold: float = 0.85
+
     # Behavior & Paths
     work_mode: Literal["hybrid", "auto"] = "hybrid"
     temp_dir: Path = Path("temp_media")
