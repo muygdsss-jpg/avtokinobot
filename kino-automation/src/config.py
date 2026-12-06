@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -40,6 +41,9 @@ class Settings(BaseSettings):
     # Gemini API
     gemini_api_key: str
     gemini_model: str = "gemini-3.8-flash"
+    # Zaxira Gemini API kalitlari (vergul bilan ajratiladi). Asosiy kalit kvotasi tugasa, avtomatik o'tadi.
+    # .env: GEMINI_BACKUP_KEYS=AIzaSy...,AIzaSy...
+    gemini_backup_keys: str = ""
 
     # Asilmedia
     asilmedia_base_url: str = "https://asilmedia.org"
@@ -91,6 +95,11 @@ class Settings(BaseSettings):
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")
+
+    @property
+    def gemini_backup_key_list(self) -> list[str]:
+        raw = re.split(r"[,;\s]+", self.gemini_backup_keys or "")
+        return [k for k in dict.fromkeys(raw) if k]
 
     def ensure_dirs(self) -> None:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
