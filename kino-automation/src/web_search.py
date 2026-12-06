@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import aiohttp
+from bs4 import BeautifulSoup
 
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
 
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 _URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
 # O'zbek tilida ekanligini bildiruvchi belgilar (turli apostrof variantlari bilan)
 _UZBEK_MARKER_RE = re.compile(r"o['`ʻ‘’ʼ]?zbek|uzbek|ozbek|tarjima", re.IGNORECASE)
-_SKIP_HOSTS = ("google.", "gstatic.", "vertexaisearch.", "googleusercontent.")
+_SKIP_HOSTS = ("google.", "gstatic.", "vertexaisearch.", "googleusercontent.", "duckduckgo.")
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -34,6 +35,41 @@ def _extract_urls(text: str, grounding_urls: list[str]) -> list[str]:
     urls = [u.rstrip(".,;") for u in _URL_RE.findall(text or "")]
     urls.extend(grounding_urls)
     return list(dict.fromkeys(urls))[:_MAX_CANDIDATES]
+
+
+async def _duckduckgo_candidates(identification: MovieIdentification) -> list[str]:
+    """API kalitsiz zaxira qidiruv: DuckDuckGo natijalaridagi havolalar."""
+    names = [n for n in dict.fromkeys([identification.title_uz, identification.title_en]) if n and n.strip()]
+    if not names:
+        return []
+    year = f" {identification.year}" if identification.year else ""
+    queries = [f"{name.strip()}{year} o'zbek tilida kino" for name in names[:2]]
+
+    found: list[str] = []
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(headers=_HEADERS, timeout=timeout) as session:
+        for query in queries:
+            try:
+                async with session.get(f"https://html.duckduckgo.com/html/?q={quote(query)}") as resp:
+                    if resp.status != 200:
+                        logger.warning("DuckDuckGo status %s for %r", resp.status, query)
+                        continue
+                    html_text = await resp.text(errors="ignore")
+            except Exception as exc:
+                logger.warning("DuckDuckGo search failed for %r: %s", query, exc)
+                continue
+            soup = BeautifulSoup(html_text, "html.parser")
+            for anchor in soup.select("a.result__a"):
+                href = anchor.get("href", "")
+                if "uddg=" in href:
+                    target = parse_qs(urlparse(href).query).get("uddg", [""])[0]
+                else:
+                    target = href
+                if target.startswith("//"):
+                    target = "https:" + target
+                if target.startswith("http"):
+                    found.append(target)
+    return list(dict.fromkeys(found))[:_MAX_CANDIDATES]
 
 
 async def _verify_page(
@@ -78,8 +114,15 @@ async def find_uzbek_movie_link(
     identification: MovieIdentification,
 ) -> str | None:
     """Search Google (via Gemini grounding) for an Uzbek-language page of the movie and verify it."""
-    text, grounding_urls = await gemini.search_uzbek_pages(identification)
-    candidates = _extract_urls(text, grounding_urls)
+    candidates: list[str] = []
+    try:
+        text, grounding_urls = await gemini.search_uzbek_pages(identification)
+        candidates = _extract_urls(text, grounding_urls)
+    except Exception as exc:
+        # Masalan 429 (kvota tugagan): Gemini'siz, DuckDuckGo orqali qidiramiz.
+        logger.warning("Gemini Google qidiruvi ishlamadi (%s); DuckDuckGo ishlatiladi", str(exc)[:120])
+    if not candidates:
+        candidates = await _duckduckgo_candidates(identification)
     if not candidates:
         return None
 
