@@ -30,12 +30,14 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 
+from src.asilmedia_client import AsilmediaSearchResult
 from src.config import Settings
 from src.db import Database, MovieEpisodeRecord, MovieRecord
 from src.pipeline import (
     MoviePipeline,
     build_admin_review_keyboard,
     build_admin_review_text,
+    is_unavailable_error,
     parse_download_options,
 )
 from src.userbot_client import UserbotPool
@@ -185,6 +187,34 @@ def create_router(
         if user_id is None:
             return False
         return user_id in await db.get_all_admin_ids(settings.admin_ids)
+
+    async def _reply_publish_error(target: Message, job_id: int, exc: Exception) -> None:
+        """Xatolikni adminga ko'rsatadi; tugmalarni qaytaradi, kerak bo'lsa o'zbekcha havola yuboradi."""
+        extra = ""
+        if is_unavailable_error(exc):
+            link: str | None = None
+            try:
+                link = await pipeline.send_uzbek_link_for_job(job_id)
+            except Exception as link_exc:
+                logger.warning("Uzbek link search failed for job #%s: %s", job_id, link_exc)
+            if link:
+                extra = f"\n\n🌐 Asilmedia boti kinoni bermadi. O'zbekcha havola guruhga yuborildi:\n{html.escape(link)}"
+            else:
+                extra = (
+                    "\n\nℹ️ Asilmedia boti bu kinoni bermadi. Boshqa natijani tanlang "
+                    "yoki «🌐 Boshqa kino» tugmasini bosing."
+                )
+        keyboard = None
+        try:
+            job = await db.get_job(job_id)
+            raw = json.loads(job.asilmedia_json).get("results", []) if job and job.asilmedia_json else []
+            keyboard = build_admin_review_keyboard(job_id, [AsilmediaSearchResult(**r) for r in raw])
+        except Exception as kb_exc:
+            logger.warning("Could not rebuild review keyboard for job #%s: %s", job_id, kb_exc)
+        await target.reply(
+            f"❌ Xatolik yuz berdi:\n<code>{html.escape(str(exc)[:600])}</code>{extra}",
+            reply_markup=keyboard,
+        )
 
     async def _cleanup_connect(user_id: int) -> None:
         state = pending_connect.pop(user_id, None)
@@ -731,6 +761,33 @@ def create_router(
                 )
             return
 
+        if action == "otherlink":
+            await callback.answer("Google'dan o'zbekcha sahifa qidirilmoqda...", show_alert=False)
+            if callback.message:
+                await callback.message.reply("🌐 Kinoning o'zbekcha versiyasi Google'dan qidirilmoqda, kuting...")
+            try:
+                link = await pipeline.send_uzbek_link_for_job(job_id)
+            except Exception as exc:
+                logger.exception("Uzbek link search failed for job #%s", job_id)
+                if callback.message:
+                    await callback.message.reply(
+                        f"❌ Qidirishda xatolik: <code>{html.escape(str(exc)[:400])}</code>"
+                    )
+                return
+            if link:
+                await db.update_job(job_id, status="rejected")
+                if callback.message:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                    await callback.message.reply(
+                        f"✅ O'zbekcha havola guruhga yuborildi:\n🔗 {html.escape(link)}"
+                    )
+            elif callback.message:
+                await callback.message.reply(
+                    "😔 Ishonchli o'zbekcha havola topilmadi. Boshqa natijani tanlang yoki "
+                    "«✏️ Boshqa nom» bilan qayta qidiring."
+                )
+            return
+
         await db.update_job(job_id, status="processing")
         await callback.answer("Jarayon boshlandi, kuting...", show_alert=False)
         if callback.message:
@@ -797,9 +854,7 @@ def create_router(
             await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
             logger.exception("Admin action %s failed for job #%s", action, job_id)
             if callback.message:
-                await callback.message.reply(
-                    f"❌ Xatolik yuz berdi:\n<code>{html.escape(str(exc))}</code>"
-                )
+                await _reply_publish_error(callback.message, job_id, exc)
 
     @router.callback_query(F.data.startswith("movie:"))
     async def on_movie_pick(callback: CallbackQuery) -> None:
@@ -944,7 +999,7 @@ def create_router(
                         )
                 except Exception as exc:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await message.answer(f"❌ Xatolik yuz berdi:\n<code>{html.escape(str(exc))}</code>")
+                    await _reply_publish_error(message, job_id, exc)
                 return
 
             if mode == "options":
@@ -975,7 +1030,7 @@ def create_router(
                         )
                 except Exception as exc:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await message.answer(f"❌ Xatolik yuz berdi:\n<code>{html.escape(str(exc))}</code>")
+                    await _reply_publish_error(message, job_id, exc)
                 return
 
         if text.isdigit():
