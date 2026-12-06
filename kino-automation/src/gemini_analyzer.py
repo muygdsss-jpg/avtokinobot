@@ -24,6 +24,35 @@ FALLBACK_MODELS = (
 
 TRANSIENT_HTTP_CODES = (404, 429, 500, 502, 503, 504)
 
+# Kvota tugagan kalitga qayta urinishdan oldingi pauza (soniya)
+QUOTA_COOLDOWN_SEC = 600
+GROUNDING_COOLDOWN_SEC = 900
+
+
+class GeminiQuotaError(RuntimeError):
+    """Joriy Gemini API kalitining kvotasi (429) tugagan."""
+
+
+def _build_client(api_key: str) -> genai.Client:
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=45_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+
+
+def _load_backup_keys_from_settings() -> list[str]:
+    """.env dagi GEMINI_BACKUP_KEYS ni o'qiydi (main.py o'zgartirilmagan bo'lsa ham ishlashi uchun)."""
+    try:
+        from src.config import Settings
+
+        return Settings().gemini_backup_key_list
+    except Exception as exc:  # pragma: no cover - sozlamalar o'qilmasa zaxira kalitlarsiz davom etamiz
+        logger.warning("Could not load GEMINI_BACKUP_KEYS: %s", exc)
+        return []
+
 
 class MovieIdentification(BaseModel):
     """Structured movie identification output from Gemini."""
@@ -109,7 +138,10 @@ Agar video umuman kino/serial bo'lmasa yoki aniqlab bo'lmasa, `is_movie_clip=fal
 
 
 class GeminiVideoAnalyzer:
-    """Identifies movies from short video clips using the Gemini Files + GenerateContent API."""
+    """Identifies movies from short video clips using the Gemini Files + GenerateContent API.
+
+    Bir nechta API kalit bilan ishlaydi: asosiy kalit kvotasi (429) tugasa, zaxira kalitga o'tadi.
+    """
 
     def __init__(
         self,
@@ -117,19 +149,22 @@ class GeminiVideoAnalyzer:
         model: str = "gemini-3.8-flash",
         prompt: str = DEFAULT_IDENTIFY_PROMPT,
         client: genai.Client | None = None,
+        backup_keys: list[str] | None = None,
     ) -> None:
-        self._client = client or genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(
-                timeout=45_000,
-                retry_options=types.HttpRetryOptions(attempts=1),
-            ),
-        )
+        if backup_keys is None:
+            backup_keys = _load_backup_keys_from_settings()
+        unique_backup = [k.strip() for k in dict.fromkeys(backup_keys) if k and k.strip() and k.strip() != api_key]
+
+        self._clients: list[genai.Client] = [client or _build_client(api_key)]
+        self._clients.extend(_build_client(k) for k in unique_backup)
+        self._client = self._clients[0]  # eski kod bilan moslik uchun
         self.model = model
         self.prompt = prompt
         self._last_working_model: str | None = None
-        # Google qidiruv (grounding) kvotasi tugasa, shu vaqtgacha qayta urinmaymiz
-        self._grounding_blocked_until: float = 0.0
+        # Har bir kalit uchun: kvota tugagan bo'lsa, qaysi vaqtgacha kutish
+        self._block_until: list[float] = [0.0] * len(self._clients)
+        self._grounding_block_until: list[float] = [0.0] * len(self._clients)
+        logger.info("Gemini API kalitlari soni: %d (1 asosiy + %d zaxira)", len(self._clients), len(self._clients) - 1)
 
     def _candidate_models(self) -> list[str]:
         ordered = []
@@ -138,11 +173,20 @@ class GeminiVideoAnalyzer:
         ordered.extend([self.model, *FALLBACK_MODELS])
         return list(dict.fromkeys(ordered))
 
-    def _generate_with_failover(self, uploaded: object) -> object:
+    def _key_order(self) -> list[int]:
+        """Avval kvotasi tugamagan kalitlar, keyin (oxirgi chora sifatida) pauzadagilari."""
+        now = time.monotonic()
+        indexes = range(len(self._clients))
+        ready = [i for i in indexes if now >= self._block_until[i]]
+        waiting = sorted((i for i in indexes if now < self._block_until[i]), key=lambda i: self._block_until[i])
+        return ready + waiting
+
+    def _generate_with_failover(self, client: genai.Client, uploaded: object) -> object:
         last_error: Exception | None = None
         candidates = self._candidate_models()
 
         for attempt_round in range(2):
+            quota_hits = 0
             for model_name in candidates:
                 logger.info(
                     "Analyzing clip with model %s (round %d)...",
@@ -150,7 +194,7 @@ class GeminiVideoAnalyzer:
                     attempt_round + 1,
                 )
                 try:
-                    resp = self._client.models.generate_content(
+                    resp = client.models.generate_content(
                         model=model_name,
                         contents=[uploaded, self.prompt],
                         config=types.GenerateContentConfig(
@@ -164,6 +208,8 @@ class GeminiVideoAnalyzer:
                 except genai_errors.APIError as exc:
                     last_error = exc
                     code = getattr(exc, "code", None)
+                    if code == 429:
+                        quota_hits += 1
                     if code in TRANSIENT_HTTP_CODES:
                         if self._last_working_model == model_name:
                             self._last_working_model = None
@@ -179,15 +225,29 @@ class GeminiVideoAnalyzer:
                     logger.warning("Network/timeout error on %s (%s), trying next...", model_name, exc)
                     continue
 
+            if quota_hits:
+                # Kvota tugagan: kutishdan ko'ra zaxira kalitga o'tgan ma'qul.
+                raise GeminiQuotaError(f"Gemini kvotasi tugagan: {last_error}")
+
             if attempt_round == 0:
                 logger.warning("All Gemini models busy in round 1; waiting 3s before retry round 2...")
                 time.sleep(3)
 
         raise RuntimeError(f"All Gemini models failed: {last_error}")
 
-    def _analyze_sync(self, video_path: Path, poll_timeout_sec: int = 180) -> MovieIdentification:
+    def _analyze_with_client(
+        self,
+        client: genai.Client,
+        video_path: Path,
+        poll_timeout_sec: int,
+    ) -> MovieIdentification:
         logger.info("Uploading %s to Gemini Files API...", video_path.name)
-        uploaded = self._client.files.upload(file=str(video_path))
+        try:
+            uploaded = client.files.upload(file=str(video_path))
+        except genai_errors.APIError as exc:
+            if getattr(exc, "code", None) == 429:
+                raise GeminiQuotaError(f"Gemini Files kvotasi tugagan: {exc}") from exc
+            raise
         try:
             deadline = time.monotonic() + poll_timeout_sec
             while True:
@@ -201,9 +261,9 @@ class GeminiVideoAnalyzer:
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"Timed out waiting for Gemini file {uploaded.name}")
                 time.sleep(1)
-                uploaded = self._client.files.get(name=uploaded.name)
+                uploaded = client.files.get(name=uploaded.name)
 
-            response = self._generate_with_failover(uploaded)
+            response = self._generate_with_failover(client, uploaded)
             if getattr(response, "parsed", None) is not None and isinstance(
                 response.parsed, MovieIdentification
             ):
@@ -213,9 +273,20 @@ class GeminiVideoAnalyzer:
             return MovieIdentification.model_validate_json(response.text)
         finally:
             try:
-                self._client.files.delete(name=uploaded.name)
+                client.files.delete(name=uploaded.name)
             except Exception as exc:  # pragma: no cover - best-effort cleanup
                 logger.warning("Failed to delete Gemini file %s: %s", uploaded.name, exc)
+
+    def _analyze_sync(self, video_path: Path, poll_timeout_sec: int = 180) -> MovieIdentification:
+        last_error: Exception | None = None
+        for idx in self._key_order():
+            try:
+                return self._analyze_with_client(self._clients[idx], video_path, poll_timeout_sec)
+            except GeminiQuotaError as exc:
+                last_error = exc
+                self._block_until[idx] = time.monotonic() + QUOTA_COOLDOWN_SEC
+                logger.warning("Gemini kalit #%d kvotasi tugadi, keyingi kalitga o'tilmoqda...", idx + 1)
+        raise last_error or RuntimeError("Gemini kalitlari mavjud emas")
 
     async def identify_movie(self, video_path: Path) -> MovieIdentification:
         """Upload video clip, wait until processed, and return structured movie metadata."""
@@ -228,43 +299,51 @@ class GeminiVideoAnalyzer:
     # ------------------------------------------------------------------
     def _grounded_search_sync(self, prompt: str) -> tuple[str, list[str]]:
         """Run Gemini with Google Search grounding. Returns (answer_text, grounding_urls)."""
+        now = time.monotonic()
+        key_indexes = [i for i in range(len(self._clients)) if now >= self._grounding_block_until[i]]
+        if not key_indexes:
+            raise GeminiQuotaError("Barcha Gemini kalitlarida Google qidiruv kvotasi tugagan; kutilmoqda")
+
         last_error: Exception | None = None
-        quota_hit = False
-        for model_name in self._candidate_models()[:3]:
-            try:
-                resp = self._client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        tools=[types.Tool(google_search=types.GoogleSearch())],
-                        temperature=0.1,
-                    ),
-                )
-                urls: list[str] = []
-                for cand in getattr(resp, "candidates", None) or []:
-                    meta = getattr(cand, "grounding_metadata", None)
-                    for chunk in getattr(meta, "grounding_chunks", None) or []:
-                        uri = getattr(getattr(chunk, "web", None), "uri", None)
-                        if uri:
-                            urls.append(uri)
-                return (getattr(resp, "text", None) or ""), urls
-            except genai_errors.APIError as exc:
-                last_error = exc
-                if getattr(exc, "code", None) == 429:
-                    quota_hit = True
-                logger.warning("Google-grounded search failed on %s (%s), trying next...", model_name, exc)
-            except (TimeoutError, ConnectionError, OSError) as exc:
-                last_error = exc
-                logger.warning("Network error on %s during grounded search (%s)", model_name, exc)
-        if quota_hit:
-            self._grounding_blocked_until = time.monotonic() + 900
-            raise RuntimeError("Google qidiruv kvotasi tugagan (429); 15 daqiqa kutiladi")
+        for idx in key_indexes:
+            client = self._clients[idx]
+            quota_hit = False
+            for model_name in self._candidate_models()[:3]:
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            tools=[types.Tool(google_search=types.GoogleSearch())],
+                            temperature=0.1,
+                        ),
+                    )
+                    urls: list[str] = []
+                    for cand in getattr(resp, "candidates", None) or []:
+                        meta = getattr(cand, "grounding_metadata", None)
+                        for chunk in getattr(meta, "grounding_chunks", None) or []:
+                            uri = getattr(getattr(chunk, "web", None), "uri", None)
+                            if uri:
+                                urls.append(uri)
+                    return (getattr(resp, "text", None) or ""), urls
+                except genai_errors.APIError as exc:
+                    last_error = exc
+                    if getattr(exc, "code", None) == 429:
+                        quota_hit = True
+                    logger.warning(
+                        "Google-grounded search failed on %s (key #%d): %s", model_name, idx + 1, str(exc)[:160]
+                    )
+                except (TimeoutError, ConnectionError, OSError) as exc:
+                    last_error = exc
+                    logger.warning("Network error on %s during grounded search (%s)", model_name, exc)
+            if quota_hit:
+                self._grounding_block_until[idx] = time.monotonic() + GROUNDING_COOLDOWN_SEC
+                logger.warning("Gemini kalit #%d: Google qidiruv kvotasi tugadi, keyingisiga o'tilmoqda...", idx + 1)
+
         raise RuntimeError(f"Google-grounded search failed: {last_error}")
 
     async def search_uzbek_pages(self, identification: MovieIdentification) -> tuple[str, list[str]]:
         """Ask Gemini (with Google Search) for pages where this movie exists in Uzbek."""
-        if time.monotonic() < self._grounding_blocked_until:
-            raise RuntimeError("Google qidiruv kvotasi tugagan, kutilmoqda")
         names = [n for n in (identification.title_uz, identification.title_en, identification.title_ru) if n]
         names_str = " / ".join(dict.fromkeys(names)) or "noma'lum"
         year_str = f" ({identification.year})" if identification.year else ""
