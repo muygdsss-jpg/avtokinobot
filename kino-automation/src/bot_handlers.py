@@ -556,7 +556,10 @@ def create_router(
             await message.answer("Foydalanish: <code>/search Muqaddima</code>")
             return
         query = parts[1].strip()
-        await message.answer(f"🔎 <b>{html.escape(query)}</b> bo'yicha Asilmediadan qidirilmoqda...")
+        await message.answer(
+            f"🔎 <b>{html.escape(query)}</b> bo'yicha Asilmediadan qidirilmoqda "
+            "(topilmasa Google'dan ham qidiriladi)..."
+        )
         job_id, identification, results = await pipeline.create_manual_search_job(
             admin_id=user_id,
             movie_name=query,
@@ -568,6 +571,7 @@ def create_router(
             results,
             pipeline.asilmedia.build_search_url(query),
             next_code=next_code,
+            fallback_url=await pipeline.get_fallback_url(job_id),
         )
         keyboard = build_admin_review_keyboard(job_id, results)
         await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
@@ -944,7 +948,14 @@ def create_router(
                     identification, results = await pipeline.requery_asilmedia(job_id, text)
                     search_url = pipeline.asilmedia.build_search_url(text)
                     next_code = await db.get_next_sequential_code(settings.next_movie_code)
-                    caption = build_admin_review_text(job_id, identification, results, search_url, next_code=next_code)
+                    caption = build_admin_review_text(
+                        job_id,
+                        identification,
+                        results,
+                        search_url,
+                        next_code=next_code,
+                        fallback_url=await pipeline.get_fallback_url(job_id),
+                    )
                     keyboard = build_admin_review_keyboard(job_id, results)
                     await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
                 except Exception as exc:
@@ -1040,14 +1051,24 @@ def create_router(
                 return
 
         if user_id is not None and await is_admin(user_id):
-            await message.answer(f"🔎 <b>{html.escape(text)}</b> bo'yicha Asilmediadan qidirilmoqda...")
+            await message.answer(
+                f"🔎 <b>{html.escape(text)}</b> bo'yicha Asilmediadan qidirilmoqda "
+                "(topilmasa Google'dan ham qidiriladi)..."
+            )
             job_id, identification, results = await pipeline.create_manual_search_job(
                 admin_id=user_id,
                 movie_name=text,
             )
             search_url = pipeline.asilmedia.build_search_url(text)
             next_code = await db.get_next_sequential_code(settings.next_movie_code)
-            caption = build_admin_review_text(job_id, identification, results, search_url, next_code=next_code)
+            caption = build_admin_review_text(
+                job_id,
+                identification,
+                results,
+                search_url,
+                next_code=next_code,
+                fallback_url=await pipeline.get_fallback_url(job_id),
+            )
             keyboard = build_admin_review_keyboard(job_id, results)
             await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
             return
