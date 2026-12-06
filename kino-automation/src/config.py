@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     asilmedia_bot_username: str = "asilmediabot"
     preferred_quality: str = "720p"
 
+    # Asilmediada topilmasa Google orqali o'zbekcha sahifa qidirish (.env: UZBEK_LINK_SEARCH=false bilan o'chiriladi)
+    uzbek_link_search: bool = True
+
     # Behavior & Paths
     work_mode: Literal["hybrid", "auto"] = "hybrid"
     temp_dir: Path = Path("temp_media")
