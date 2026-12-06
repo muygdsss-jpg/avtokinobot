@@ -16,6 +16,7 @@ from src.asilmedia_client import AsilmediaClient, AsilmediaMovieDetails, Asilmed
 from src.config import Settings
 from src.db import Database, JobRecord, MovieRecord
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
+from src.matching import result_similarity
 from src.userbot_client import UserbotPool, UserbotService
 from src.web_search import find_uzbek_movie_link
 
@@ -88,6 +89,23 @@ def _truncate_plain(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def is_unavailable_error(exc: BaseException) -> bool:
+    """@asilmediabot kinoni bermagan (video yubormagan / 'kino topilmadi') holatini aniqlaydi."""
+    msg = str(exc).lower()
+    return "yubormadi" in msg or "oxirgi javob" in msg
+
+
+def rank_results(
+    identification: MovieIdentification,
+    results: list[AsilmediaSearchResult],
+) -> list[AsilmediaSearchResult]:
+    """Har bir natijaning `score` maydonini 0..1 o'xshashlikka almashtirib, eng o'xshashini birinchi qo'yadi."""
+    names = [identification.title_uz or "", identification.title_en or "", identification.title_ru or ""]
+    for item in results:
+        item.score = result_similarity(names, identification.year, item.title, item.year)
+    return sorted(results, key=lambda item: item.score, reverse=True)
 
 
 def _asilmedia_payload(
@@ -190,6 +208,7 @@ def build_admin_review_text(
     search_url: str,
     next_code: int | None = None,
     fallback_url: str | None = None,
+    note: str | None = None,
 ) -> str:
     title = _safe_title(identification)
     conf_emoji = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(identification.confidence, "⚪")
@@ -199,6 +218,8 @@ def build_admin_review_text(
         f"🎬 <b>Kino:</b> {html.escape(title)}",
         f"{conf_emoji} <b>Ishonchlilik:</b> {identification.confidence}",
     ]
+    if note:
+        lines.append(html.escape(note))
     if next_code is not None:
         lines.append(f"🔢 <b>Navbatdagi kod:</b> <code>{next_code}</code>")
     if identification.is_series:
@@ -214,7 +235,8 @@ def build_admin_review_text(
     if results:
         lines.append("🔎 <b>Topilgan kinolar (yuklash uchun tugmani bosing):</b>")
         for idx, item in enumerate(results, start=1):
-            lines.append(f"{idx}. {html.escape(_truncate_plain(item.title, 90))}")
+            pct = f" — {int(item.score * 100)}% mos" if 0.0 <= item.score <= 1.0 else ""
+            lines.append(f"{idx}. {html.escape(_truncate_plain(item.title, 90))}{pct}")
     else:
         lines.append("⚠️ Saytda avtomatik natija topilmadi. «🤖 Botdan nom bilan» tugmasini bosib ko'ring.")
         if fallback_url:
@@ -289,6 +311,14 @@ def build_admin_review_keyboard(
     rows.append(
         [
             InlineKeyboardButton(
+                text="🌐 Boshqa kino (o'zbekcha havola)",
+                callback_data=f"job:otherlink:{job_id}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text="✏️ Boshqa nom",
                 callback_data=f"job:requery:{job_id}",
             ),
@@ -351,6 +381,59 @@ class MoviePipeline:
 
         return await self.userbot.download_group_video(group_chat_id, group_message_id, dest_path)
 
+    async def _search_ranked(
+        self,
+        identification: MovieIdentification,
+        queries: list[str],
+        preferred_year: int | None = None,
+    ) -> list[AsilmediaSearchResult]:
+        """Asilmediadan ko'proq natija olib, nomi eng o'xshashlarini tanlab, 3 tagacha qaytaradi."""
+        raw = await self.asilmedia.search_movies(
+            queries=queries,
+            preferred_year=preferred_year,
+            limit=8,
+        )
+        return rank_results(identification, raw)[:3]
+
+    async def _post_uzbek_link(
+        self,
+        job: JobRecord,
+        identification: MovieIdentification,
+        url: str,
+    ) -> None:
+        await self._send_group_message(
+            job.group_chat_id,
+            f"ℹ️ <b>{html.escape(_safe_title(identification))}</b> kinosini botdan yuklab bo'lmadi. "
+            f"O'zbekcha versiyasini shu saytda ko'rishingiz mumkin:\n🔗 {html.escape(url)}",
+            reply_to_message_id=job.group_message_id or None,
+        )
+
+    async def _find_and_post_link(
+        self,
+        job: JobRecord,
+        identification: MovieIdentification,
+    ) -> str | None:
+        """Google orqali o'zbekcha sahifa topib guruhga yuboradi; xatolik oqimni to'xtatmaydi."""
+        try:
+            url = await find_uzbek_movie_link(self.gemini, identification)
+        except Exception as exc:
+            logger.warning("Job #%s: Google fallback search failed: %s", job.id, exc)
+            return None
+        if url:
+            await self._post_uzbek_link(job, identification, url)
+        return url
+
+    async def send_uzbek_link_for_job(self, job_id: int) -> str | None:
+        """Admin «Boshqa kino» tugmasini bosganda: o'zbekcha havolani topib guruhga yuboradi."""
+        job = await self.db.get_job(job_id)
+        if job is None or not job.gemini_json:
+            raise ValueError(f"Job #{job_id} topilmadi")
+        identification = MovieIdentification.model_validate_json(job.gemini_json)
+        url = await find_uzbek_movie_link(self.gemini, identification)
+        if url:
+            await self._post_uzbek_link(job, identification, url)
+        return url
+
     async def create_manual_search_job(
         self,
         *,
@@ -360,16 +443,17 @@ class MoviePipeline:
     ) -> tuple[int, MovieIdentification, list[AsilmediaSearchResult]]:
         """Create a confirmation job from a movie name typed directly by an admin."""
         clean_name = movie_name.strip()
-        results = await self.asilmedia.search_movies(queries=[clean_name], limit=3)
         identification = MovieIdentification(
             is_movie_clip=True,
             title_en=clean_name,
             title_uz=clean_name,
-            confidence="high" if results else "medium",
+            confidence="medium",
             search_queries=[clean_name],
             description_uz="",
             reasoning_uz="Admin tomonidan kiritilgan kino nomi.",
         )
+        results = await self._search_ranked(identification, [clean_name])
+        identification.confidence = "high" if results else "medium"
         job = await self.db.create_job(
             file_unique_id=f"manual_{uuid.uuid4().hex}",
             clip_file_id=clip_file_id,
@@ -507,45 +591,54 @@ class MoviePipeline:
                 ]
                 if q and q.strip()
             ]
-            results = await self.asilmedia.search_movies(
-                queries=queries,
-                preferred_year=identification.year,
-                limit=3,
-            )
+            results = await self._search_ranked(identification, queries, identification.year)
             fallback_url: str | None = None
             if not results and self.settings.uzbek_link_search:
-                try:
-                    fallback_url = await find_uzbek_movie_link(self.gemini, identification)
-                except Exception as exc:
-                    logger.warning("Job #%s: Google fallback search failed: %s", job.id, exc)
-                if fallback_url:
-                    await self._send_group_message(
-                        job.group_chat_id,
-                        "🔎 <b>Asilmediada topilmadi</b>, lekin o'zbekcha versiyasini "
-                        f"shu saytda ko'rishingiz mumkin:\n🔗 {html.escape(fallback_url)}",
-                        reply_to_message_id=job.group_message_id or None,
-                    )
+                fallback_url = await self._find_and_post_link(job, identification)
             asilmedia_payload = _asilmedia_payload(queries, results, fallback_url)
 
-            if self.work_mode == "auto":
+            threshold = self.settings.auto_match_threshold
+            auto_candidates = [i for i, r in enumerate(results) if r.score >= threshold]
+            review_note: str | None = None
+
+            if self.work_mode == "auto" and auto_candidates:
+                # Nomi juda o'xshash natijalar bo'lsa - avtomatik yuklaymiz.
                 await self.db.update_job(
                     job.id,
                     status="processing",
                     gemini_data=identification.model_dump(),
                     asilmedia_data=asilmedia_payload,
                 )
-                await self.publish_from_job(
-                    job.id,
-                    result_index=0 if results else None,
-                    use_bot_query_fallback=not bool(results),
+                for idx in auto_candidates:
+                    try:
+                        await self.publish_from_job(job.id, result_index=idx)
+                    except Exception as exc:
+                        if not is_unavailable_error(exc):
+                            raise
+                        logger.warning("Job #%s: result #%s bot orqali berilmadi: %s", job.id, idx, exc)
+                        continue
+                    await self._update_group_status(
+                        job.group_chat_id,
+                        status_message_id,
+                        build_group_info_text(identification, footer="✅ <b>Kanalga joylandi!</b>"),
+                        reply_to_message_id=job.group_message_id or None,
+                    )
+                    return
+
+                # Barcha mos natijalar bot orqali berilmadi: havola topib, adminga yuboramiz.
+                if fallback_url is None and self.settings.uzbek_link_search:
+                    fallback_url = await self._find_and_post_link(job, identification)
+                    asilmedia_payload["fallback_url"] = fallback_url
+                review_note = (
+                    "⚠️ Avto yuklab bo'lmadi: Asilmedia boti bu kinoni bermadi. "
+                    "Boshqa natijani tanlang yoki «Boshqa kino» tugmasini bosing."
                 )
-                await self._update_group_status(
-                    job.group_chat_id,
-                    status_message_id,
-                    build_group_info_text(identification, footer="✅ <b>Kanalga joylandi!</b>"),
-                    reply_to_message_id=job.group_message_id or None,
+            elif self.work_mode == "auto":
+                best = results[0].score if results else 0.0
+                review_note = (
+                    f"⚠️ Avto rejim: nomi yetarlicha o'xshash emas (eng yuqori: {int(best * 100)}%, "
+                    f"talab: {int(threshold * 100)}%). Tasdiqlang yoki «Boshqa kino» ni bosing."
                 )
-                return
 
             await self.db.update_job(
                 job.id,
@@ -553,7 +646,9 @@ class MoviePipeline:
                 gemini_data=identification.model_dump(),
                 asilmedia_data=asilmedia_payload,
             )
-            await self.send_admin_review(job.id, identification, results, fallback_url=fallback_url)
+            await self.send_admin_review(
+                job.id, identification, results, fallback_url=fallback_url, note=review_note
+            )
 
             # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
             # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
@@ -585,6 +680,7 @@ class MoviePipeline:
         identification: MovieIdentification,
         results: list[AsilmediaSearchResult],
         fallback_url: str | None = None,
+        note: str | None = None,
     ) -> None:
         job = await self.db.get_job(job_id)
         if job is None:
@@ -593,7 +689,13 @@ class MoviePipeline:
         search_url = self.asilmedia.build_search_url(primary_query)
         next_code = await self.db.get_next_sequential_code(self.settings.next_movie_code)
         caption = build_admin_review_text(
-            job_id, identification, results, search_url, next_code=next_code, fallback_url=fallback_url
+            job_id,
+            identification,
+            results,
+            search_url,
+            next_code=next_code,
+            fallback_url=fallback_url,
+            note=note,
         )
         keyboard = build_admin_review_keyboard(job_id, results)
         fits_caption = len(caption) <= 1024
@@ -642,15 +744,16 @@ class MoviePipeline:
         if job is None:
             raise ValueError(f"Job #{job_id} topilmadi")
         clean_name = movie_name.strip()
-        results = await self.asilmedia.search_movies(queries=[clean_name], limit=3)
         identification = MovieIdentification(
             is_movie_clip=True,
             title_en=clean_name,
             title_uz=clean_name,
-            confidence="high" if results else "medium",
+            confidence="medium",
             search_queries=[clean_name],
             reasoning_uz="Admin tomonidan qo'lda kiritilgan nom.",
         )
+        results = await self._search_ranked(identification, [clean_name])
+        identification.confidence = "high" if results else "medium"
         await self.db.update_job(
             job_id,
             status="awaiting_approval",
@@ -667,11 +770,7 @@ class MoviePipeline:
         if job is None or not job.gemini_json:
             raise ValueError(f"Job #{job_id} topilmadi")
         identification = MovieIdentification.model_validate_json(job.gemini_json)
-        results = await self.asilmedia.search_movies(
-            queries=[custom_query],
-            preferred_year=identification.year,
-            limit=3,
-        )
+        results = await self._search_ranked(identification, [custom_query], identification.year)
         await self.db.update_job(
             job_id,
             asilmedia_data=_asilmedia_payload([custom_query], results),
