@@ -395,6 +395,26 @@ class MoviePipeline:
         )
         return rank_results(identification, raw)[:3]
 
+    async def _find_link_quiet(self, identification: MovieIdentification) -> str | None:
+        """Admin qidiruvi uchun: Google'dan o'zbekcha sahifa topadi (guruhga yubormaydi, xato bersa None)."""
+        if not self.settings.uzbek_link_search:
+            return None
+        try:
+            return await find_uzbek_movie_link(self.gemini, identification)
+        except Exception as exc:
+            logger.warning("Google search for admin query failed: %s", exc)
+            return None
+
+    async def get_fallback_url(self, job_id: int) -> str | None:
+        """Job'da saqlangan Google orqali topilgan o'zbekcha havola (bo'lsa)."""
+        job = await self.db.get_job(job_id)
+        if job is None or not job.asilmedia_json:
+            return None
+        try:
+            return json.loads(job.asilmedia_json).get("fallback_url")
+        except ValueError:
+            return None
+
     async def _post_uzbek_link(
         self,
         job: JobRecord,
@@ -454,6 +474,7 @@ class MoviePipeline:
         )
         results = await self._search_ranked(identification, [clean_name])
         identification.confidence = "high" if results else "medium"
+        fallback_url = None if results else await self._find_link_quiet(identification)
         job = await self.db.create_job(
             file_unique_id=f"manual_{uuid.uuid4().hex}",
             clip_file_id=clip_file_id,
@@ -467,7 +488,7 @@ class MoviePipeline:
             job.id,
             status="awaiting_approval",
             gemini_data=identification.model_dump(),
-            asilmedia_data=_asilmedia_payload([clean_name], results),
+            asilmedia_data=_asilmedia_payload([clean_name], results, fallback_url),
         )
         return job.id, identification, results
 
@@ -685,6 +706,11 @@ class MoviePipeline:
         job = await self.db.get_job(job_id)
         if job is None:
             return
+        if fallback_url is None and job.asilmedia_json:
+            try:
+                fallback_url = json.loads(job.asilmedia_json).get("fallback_url")
+            except ValueError:
+                pass
         primary_query = identification.title_uz or identification.title_en or "kino"
         search_url = self.asilmedia.build_search_url(primary_query)
         next_code = await self.db.get_next_sequential_code(self.settings.next_movie_code)
@@ -754,11 +780,12 @@ class MoviePipeline:
         )
         results = await self._search_ranked(identification, [clean_name])
         identification.confidence = "high" if results else "medium"
+        fallback_url = None if results else await self._find_link_quiet(identification)
         await self.db.update_job(
             job_id,
             status="awaiting_approval",
             gemini_data=identification.model_dump(),
-            asilmedia_data=_asilmedia_payload([clean_name], results),
+            asilmedia_data=_asilmedia_payload([clean_name], results, fallback_url),
             error_message="",
         )
         return identification, results
@@ -771,9 +798,10 @@ class MoviePipeline:
             raise ValueError(f"Job #{job_id} topilmadi")
         identification = MovieIdentification.model_validate_json(job.gemini_json)
         results = await self._search_ranked(identification, [custom_query], identification.year)
+        fallback_url = None if results else await self._find_link_quiet(identification)
         await self.db.update_job(
             job_id,
-            asilmedia_data=_asilmedia_payload([custom_query], results),
+            asilmedia_data=_asilmedia_payload([custom_query], results, fallback_url),
             status="awaiting_approval",
         )
         return identification, results
