@@ -128,6 +128,8 @@ class GeminiVideoAnalyzer:
         self.model = model
         self.prompt = prompt
         self._last_working_model: str | None = None
+        # Google qidiruv (grounding) kvotasi tugasa, shu vaqtgacha qayta urinmaymiz
+        self._grounding_blocked_until: float = 0.0
 
     def _candidate_models(self) -> list[str]:
         ordered = []
@@ -227,7 +229,8 @@ class GeminiVideoAnalyzer:
     def _grounded_search_sync(self, prompt: str) -> tuple[str, list[str]]:
         """Run Gemini with Google Search grounding. Returns (answer_text, grounding_urls)."""
         last_error: Exception | None = None
-        for model_name in self._candidate_models():
+        quota_hit = False
+        for model_name in self._candidate_models()[:3]:
             try:
                 resp = self._client.models.generate_content(
                     model=model_name,
@@ -247,14 +250,21 @@ class GeminiVideoAnalyzer:
                 return (getattr(resp, "text", None) or ""), urls
             except genai_errors.APIError as exc:
                 last_error = exc
+                if getattr(exc, "code", None) == 429:
+                    quota_hit = True
                 logger.warning("Google-grounded search failed on %s (%s), trying next...", model_name, exc)
             except (TimeoutError, ConnectionError, OSError) as exc:
                 last_error = exc
                 logger.warning("Network error on %s during grounded search (%s)", model_name, exc)
+        if quota_hit:
+            self._grounding_blocked_until = time.monotonic() + 900
+            raise RuntimeError("Google qidiruv kvotasi tugagan (429); 15 daqiqa kutiladi")
         raise RuntimeError(f"Google-grounded search failed: {last_error}")
 
     async def search_uzbek_pages(self, identification: MovieIdentification) -> tuple[str, list[str]]:
         """Ask Gemini (with Google Search) for pages where this movie exists in Uzbek."""
+        if time.monotonic() < self._grounding_blocked_until:
+            raise RuntimeError("Google qidiruv kvotasi tugagan, kutilmoqda")
         names = [n for n in (identification.title_uz, identification.title_en, identification.title_ru) if n]
         names_str = " / ".join(dict.fromkeys(names)) or "noma'lum"
         year_str = f" ({identification.year})" if identification.year else ""
