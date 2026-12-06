@@ -82,6 +82,7 @@ async def _verify_page(
     try:
         async with session.get(url, allow_redirects=True) as resp:
             if resp.status != 200:
+                logger.info("Havola rad etildi (status %s): %s", resp.status, url)
                 return None
             final_url = str(resp.url)
             host = (urlparse(final_url).hostname or "").lower()
@@ -103,8 +104,10 @@ async def _verify_page(
         title_ok = True
         break
     if not title_ok:
+        logger.info("Havola rad etildi (kino nomi sahifada yo'q): %s", final_url)
         return None
     if not _UZBEK_MARKER_RE.search(page):
+        logger.info("Havola rad etildi (o'zbek tili belgisi yo'q): %s", final_url)
         return None
     return final_url
 
@@ -129,6 +132,7 @@ async def find_uzbek_movie_link(
     keys = _title_keys(identification)
     if not keys:
         return None
+    logger.info("O'zbekcha havola nomzodlari (%d): %s", len(candidates), candidates)
 
     timeout = aiohttp.ClientTimeout(total=15)
     async with aiohttp.ClientSession(headers=_HEADERS, timeout=timeout) as session:
