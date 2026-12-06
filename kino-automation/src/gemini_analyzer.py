@@ -75,6 +75,22 @@ class MovieIdentification(BaseModel):
         default="",
         description="Short explanation in Uzbek of visual/audio clues used to identify the movie.",
     )
+    genre_uz: str = Field(
+        default="",
+        description="Genres in Uzbek, comma separated (e.g. 'Jangari, Drama'). Empty if unknown.",
+    )
+    country_uz: str = Field(
+        default="",
+        description="Country of production in Uzbek (e.g. 'AQSH'). Empty if unknown.",
+    )
+    director: str = Field(
+        default="",
+        description="Director's name. Empty if unknown.",
+    )
+    main_cast: list[str] = Field(
+        default_factory=list,
+        description="Up to 4 main actors. Empty list if unknown.",
+    )
 
 
 DEFAULT_IDENTIFY_PROMPT = """
@@ -86,6 +102,7 @@ Videodagi kadrlar, aktyorlar, nutq/dialog, subtitrlar, musiqa va sahnaga qarab:
 3. Asilmedia.org saytidan qidirish uchun eng mos 2-4 ta qidiruv so'rovini (`search_queries`) tuzing (masalan, o'zbekcha nomi va inglizcha nomi alohida-alohida).
 4. Kanalga post qo'yish uchun o'zbek tilida qisqa, spoylersiz 1-2 gapli tavsif (`description_uz`) yozing.
 5. Adminga tushunarli bo'lishi uchun nega aynan shu kino deb topganingizni qisqacha (`reasoning_uz`) yozing.
+6. Kino haqida qo'shimcha ma'lumot bering: janr (`genre_uz`, o'zbekcha), davlat (`country_uz`, o'zbekcha), rejissyor (`director`) va 4 tagacha asosiy aktyor (`main_cast`). Bu ma'lumotlarni aniq bilmasangiz, bo'sh qoldiring — o'ylab topmang.
 
 Agar video umuman kino/serial bo'lmasa yoki aniqlab bo'lmasa, `is_movie_clip=false` yoki `confidence="low"` qilib qaytaring, taxminiy nom o'ylab topmang.
 """.strip()
@@ -203,3 +220,53 @@ class GeminiVideoAnalyzer:
         if not video_path.exists():
             raise FileNotFoundError(f"Video file not found: {video_path}")
         return await asyncio.to_thread(self._analyze_sync, video_path)
+
+    # ------------------------------------------------------------------
+    # Google Search (grounding): find Uzbek-language pages for a movie
+    # ------------------------------------------------------------------
+    def _grounded_search_sync(self, prompt: str) -> tuple[str, list[str]]:
+        """Run Gemini with Google Search grounding. Returns (answer_text, grounding_urls)."""
+        last_error: Exception | None = None
+        for model_name in self._candidate_models():
+            try:
+                resp = self._client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        tools=[types.Tool(google_search=types.GoogleSearch())],
+                        temperature=0.1,
+                    ),
+                )
+                urls: list[str] = []
+                for cand in getattr(resp, "candidates", None) or []:
+                    meta = getattr(cand, "grounding_metadata", None)
+                    for chunk in getattr(meta, "grounding_chunks", None) or []:
+                        uri = getattr(getattr(chunk, "web", None), "uri", None)
+                        if uri:
+                            urls.append(uri)
+                return (getattr(resp, "text", None) or ""), urls
+            except genai_errors.APIError as exc:
+                last_error = exc
+                logger.warning("Google-grounded search failed on %s (%s), trying next...", model_name, exc)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                last_error = exc
+                logger.warning("Network error on %s during grounded search (%s)", model_name, exc)
+        raise RuntimeError(f"Google-grounded search failed: {last_error}")
+
+    async def search_uzbek_pages(self, identification: MovieIdentification) -> tuple[str, list[str]]:
+        """Ask Gemini (with Google Search) for pages where this movie exists in Uzbek."""
+        names = [n for n in (identification.title_uz, identification.title_en, identification.title_ru) if n]
+        names_str = " / ".join(dict.fromkeys(names)) or "noma'lum"
+        year_str = f" ({identification.year})" if identification.year else ""
+        series_str = ""
+        if identification.is_series:
+            series_str = f" Bu serial: {identification.season or 1}-fasl, {identification.episode or 1}-qism."
+        prompt = (
+            f"Google'dan qidiring: «{names_str}»{year_str} kino/serialining O'ZBEK TILIDAGI "
+            f"(o'zbekcha tarjima, o'zbek tilida, uzbek dub) versiyasi qaysi saytlarda bor?{series_str}\n"
+            "Faqat shu kinoning o'zining sahifasiga olib boradigan to'g'ridan-to'g'ri havolalarni bering "
+            "(bosh sahifa yoki qidiruv sahifasi emas), ko'pi bilan 5 ta. "
+            "Har bir havolani alohida qatorda `URL: https://...` ko'rinishida yozing. "
+            "Agar ishonchli havola topolmasangiz, faqat `YO'Q` deb yozing. Havolani o'ylab topmang."
+        )
+        return await asyncio.to_thread(self._grounded_search_sync, prompt)
