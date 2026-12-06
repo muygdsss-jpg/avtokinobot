@@ -17,6 +17,7 @@ from src.config import Settings
 from src.db import Database, JobRecord, MovieRecord
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
 from src.userbot_client import UserbotPool, UserbotService
+from src.web_search import find_uzbek_movie_link
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +90,13 @@ def _truncate_plain(text: str, limit: int) -> str:
     return text[: max(0, limit - 3)].rstrip() + "..."
 
 
-def _asilmedia_payload(queries: list[str], results: list[AsilmediaSearchResult]) -> dict[str, Any]:
+def _asilmedia_payload(
+    queries: list[str],
+    results: list[AsilmediaSearchResult],
+    fallback_url: str | None = None,
+) -> dict[str, Any]:
     return {
+        "fallback_url": fallback_url,
         "queries": queries,
         "results": [
             {
@@ -143,12 +149,47 @@ def build_channel_keyboard(movie_code: str, bot_username: str) -> InlineKeyboard
     )
 
 
+def build_group_info_text(
+    identification: MovieIdentification,
+    footer: str = "⏳ Tez orada yuklab beriladi.",
+) -> str:
+    """Guruhga yuboriladigan kino haqidagi ma'lumot kartochkasi (admin tasdiqlashidan oldin)."""
+    lines = [
+        "✅ <b>Kino nomi topildi!</b>",
+        "",
+        f"🎬 <b>{html.escape(_safe_title(identification))}</b>",
+    ]
+    if identification.is_series:
+        parts = ["Serial"]
+        if identification.season:
+            parts.append(f"{identification.season}-fasl")
+        if identification.episode:
+            parts.append(f"{identification.episode}-qism")
+        lines.append(f"📺 {html.escape(', '.join(parts))}")
+    if identification.genre_uz.strip():
+        lines.append(f"🎭 <b>Janr:</b> {html.escape(identification.genre_uz.strip())}")
+    if identification.country_uz.strip():
+        lines.append(f"🌍 <b>Davlat:</b> {html.escape(identification.country_uz.strip())}")
+    if identification.director.strip():
+        lines.append(f"🎞 <b>Rejissyor:</b> {html.escape(identification.director.strip())}")
+    cast = [c.strip() for c in identification.main_cast if c and c.strip()][:4]
+    if cast:
+        lines.append(f"👥 <b>Aktyorlar:</b> {html.escape(', '.join(cast))}")
+    if identification.description_uz.strip():
+        lines.append("")
+        lines.append(f"📝 {html.escape(_truncate_plain(identification.description_uz, 600))}")
+    lines.append("")
+    lines.append(footer)
+    return "\n".join(lines)
+
+
 def build_admin_review_text(
     job_id: int,
     identification: MovieIdentification,
     results: list[AsilmediaSearchResult],
     search_url: str,
     next_code: int | None = None,
+    fallback_url: str | None = None,
 ) -> str:
     title = _safe_title(identification)
     conf_emoji = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(identification.confidence, "⚪")
@@ -176,6 +217,8 @@ def build_admin_review_text(
             lines.append(f"{idx}. {html.escape(_truncate_plain(item.title, 90))}")
     else:
         lines.append("⚠️ Saytda avtomatik natija topilmadi. «🤖 Botdan nom bilan» tugmasini bosib ko'ring.")
+        if fallback_url:
+            lines.append(f"🌐 <b>O'zbekcha manba (Google):</b> {html.escape(fallback_url)}")
     return "\n".join(lines)
 
 
@@ -349,17 +392,45 @@ class MoviePipeline:
         chat_id: int,
         message_id: int | None,
         text: str,
+        reply_to_message_id: int | None = None,
     ) -> None:
-        if not message_id:
-            return
+        """Edit the 'searching' status message; if that is impossible, send a new message instead."""
+        if message_id:
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Could not edit group status message %s: %s", message_id, exc)
         try:
-            await self.bot.edit_message_text(
+            await self.bot.send_message(
                 chat_id=chat_id,
-                message_id=message_id,
                 text=text,
+                reply_to_message_id=reply_to_message_id,
+                allow_sending_without_reply=True,
             )
         except Exception as exc:
-            logger.debug("Could not edit group status message %s: %s", message_id, exc)
+            logger.warning("Could not send group status message to %s: %s", chat_id, exc)
+
+    async def _send_group_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: int | None = None,
+    ) -> None:
+        try:
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_to_message_id=reply_to_message_id,
+                allow_sending_without_reply=True,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not send group message to %s: %s", chat_id, exc)
 
     async def process_incoming_clip(
         self,
@@ -422,8 +493,8 @@ class MoviePipeline:
             await self._update_group_status(
                 job.group_chat_id,
                 status_message_id,
-                f"🎬 <b>Kino nomi:</b> {html.escape(_safe_title(identification))}\n"
-                "⏳ Tez orada yuklab beriladi.",
+                build_group_info_text(identification),
+                reply_to_message_id=job.group_message_id or None,
             )
 
             queries = [
@@ -441,7 +512,20 @@ class MoviePipeline:
                 preferred_year=identification.year,
                 limit=3,
             )
-            asilmedia_payload = _asilmedia_payload(queries, results)
+            fallback_url: str | None = None
+            if not results and self.settings.uzbek_link_search:
+                try:
+                    fallback_url = await find_uzbek_movie_link(self.gemini, identification)
+                except Exception as exc:
+                    logger.warning("Job #%s: Google fallback search failed: %s", job.id, exc)
+                if fallback_url:
+                    await self._send_group_message(
+                        job.group_chat_id,
+                        "🔎 <b>Asilmediada topilmadi</b>, lekin o'zbekcha versiyasini "
+                        f"shu saytda ko'rishingiz mumkin:\n🔗 {html.escape(fallback_url)}",
+                        reply_to_message_id=job.group_message_id or None,
+                    )
+            asilmedia_payload = _asilmedia_payload(queries, results, fallback_url)
 
             if self.work_mode == "auto":
                 await self.db.update_job(
@@ -458,8 +542,8 @@ class MoviePipeline:
                 await self._update_group_status(
                     job.group_chat_id,
                     status_message_id,
-                    f"✅ <b>{html.escape(_safe_title(identification))}</b> "
-                    "topildi va kanalga joylandi!",
+                    build_group_info_text(identification, footer="✅ <b>Kanalga joylandi!</b>"),
+                    reply_to_message_id=job.group_message_id or None,
                 )
                 return
 
@@ -469,7 +553,7 @@ class MoviePipeline:
                 gemini_data=identification.model_dump(),
                 asilmedia_data=asilmedia_payload,
             )
-            await self.send_admin_review(job.id, identification, results)
+            await self.send_admin_review(job.id, identification, results, fallback_url=fallback_url)
 
             # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
             # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
@@ -500,6 +584,7 @@ class MoviePipeline:
         job_id: int,
         identification: MovieIdentification,
         results: list[AsilmediaSearchResult],
+        fallback_url: str | None = None,
     ) -> None:
         job = await self.db.get_job(job_id)
         if job is None:
@@ -507,7 +592,9 @@ class MoviePipeline:
         primary_query = identification.title_uz or identification.title_en or "kino"
         search_url = self.asilmedia.build_search_url(primary_query)
         next_code = await self.db.get_next_sequential_code(self.settings.next_movie_code)
-        caption = build_admin_review_text(job_id, identification, results, search_url, next_code=next_code)
+        caption = build_admin_review_text(
+            job_id, identification, results, search_url, next_code=next_code, fallback_url=fallback_url
+        )
         keyboard = build_admin_review_keyboard(job_id, results)
         fits_caption = len(caption) <= 1024
 
