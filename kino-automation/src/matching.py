@@ -74,3 +74,41 @@ def result_similarity(
     if query_year and year and abs(query_year - year) > 1:
         best *= 0.6
     return round(min(best, 1.0), 3)
+
+
+_UZ_MARKER_ORIG_RE = re.compile(r"\b(?:uzbek|o['`ʻ‘’ʼ]?zbek)", re.IGNORECASE)
+
+
+def has_uzbek_marker(title: str) -> bool:
+    """Sarlavhada «Uzbek tilida / O'zbekcha tarjima» belgisi bormi."""
+    return bool(_UZ_MARKER_RE.search(_APOS_RE.sub("", title.lower())))
+
+
+def display_site_title(title: str) -> str:
+    """Asilmedia sarlavhasini o'qishga qulay ko'rinishga keltiradi (teglar va «Uzbek tilida...» siz)."""
+    text = _TAG_RE.sub(" ", title)
+    marker = _UZ_MARKER_ORIG_RE.search(text)
+    if marker and marker.start() > 0:
+        text = text[: marker.start()]
+    text = " ".join(text.split()).strip(" -–—:,;")
+    return text or title.strip()
+
+
+def is_exact_match(
+    score: float,
+    threshold: float,
+    query_year: int | None,
+    result_title: str,
+    result_year: int | None = None,
+) -> bool:
+    """
+    «Aniq o'sha kino»: nom yetarlicha mos, yil (ikkalasida ham bo'lsa) bir xil va
+    sarlavhada o'zbek tili belgisi bor.
+    """
+    if score < threshold:
+        return False
+    _, title_year = parse_site_title(result_title)
+    year = title_year or result_year
+    if query_year and year and query_year != year:
+        return False
+    return has_uzbek_marker(result_title)
