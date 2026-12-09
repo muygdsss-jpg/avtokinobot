@@ -19,7 +19,7 @@ from src.config import Settings
 from src.db import Database, JobRecord, MovieRecord
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
 from src.matching import display_site_title, is_exact_match, result_similarity
-from src.userbot_client import UserbotPool, UserbotService
+from src.userbot_client import PublicBotUploadError, UserbotPool, UserbotService
 from src.web_search import find_uzbek_movie_link
 
 logger = logging.getLogger(__name__)
@@ -284,14 +284,17 @@ def build_job_error_keyboard(job_id: int) -> InlineKeyboardMarkup:
 def build_admin_review_keyboard(
     job_id: int,
     results: list[AsilmediaSearchResult],
+    exact_threshold: float = 0.95,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for idx, item in enumerate(results[:3]):
         short_title = item.title[:34] + ("..." if len(item.title) > 34 else "")
+        is_recommendation = 0.0 <= item.score < exact_threshold
+        label = "⚠️ Tavsiya sifatida yuklash" if is_recommendation else "✅ Tartib kod bilan joylash"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"✅ Tartib kod bilan joylash ({idx + 1}): {short_title}",
+                    text=f"{label} ({idx + 1}): {short_title}",
                     callback_data=f"job:approve:{job_id}:{idx}",
                 )
             ]
@@ -400,6 +403,15 @@ class MoviePipeline:
                 logger.warning("Bot API download failed, falling back to Userbot: %s", exc)
 
         return await self.userbot.download_group_video(group_chat_id, group_message_id, dest_path)
+
+    @staticmethod
+    def _recommend_question(results: list[AsilmediaSearchResult], best: float, threshold: float) -> str:
+        if not results:
+            return "⚠️ Hech qanday mos kino topilmadi."
+        return (
+            f"⚠️ Aynan o'sha kino topilmadi (eng yaqin variant: {int(best * 100)}% mos, talab: {int(threshold * 100)}%). "
+            "Eng yaqin variantni TAVSIYA sifatida yuklaymizmi? Yuklansa, postda «bu tavsiya» deb yoziladi."
+        )
 
     def _is_exact(self, identification: MovieIdentification, item: AsilmediaSearchResult) -> bool:
         """Natija «aniq o'sha kino»mi (nom, yil va o'zbek tili belgisi bo'yicha)."""
@@ -803,10 +815,11 @@ class MoviePipeline:
                         "Tasdiqlang."
                     )
                 else:
-                    review_note = (
-                        f"⚠️ Avto rejim: aniq mos kino topilmadi (eng yuqori: {int(best * 100)}%, "
-                        f"talab: {int(threshold * 100)}%). Natijalar — faqat tavsiya."
-                    )
+                    review_note = self._recommend_question(results, best, threshold)
+
+            if review_note is None and results and not exact_idx:
+                # Hybrid rejimda ham: aynan o'sha kino topilmasa, tavsiyani yuklash-yuklamaslikni admin hal qiladi.
+                review_note = self._recommend_question(results, results[0].score, threshold)
 
             await self.db.update_job(
                 job.id,
@@ -871,7 +884,7 @@ class MoviePipeline:
             note=note,
             exact_threshold=self.settings.auto_match_threshold,
         )
-        keyboard = build_admin_review_keyboard(job_id, results)
+        keyboard = build_admin_review_keyboard(job_id, results, self.settings.auto_match_threshold)
         fits_caption = len(caption) <= 1024
 
         for admin_id in await self.db.get_all_admin_ids(self.settings.admin_ids):
@@ -977,6 +990,40 @@ class MoviePipeline:
             await self.db.set_next_sequential_code(accepted_code + 1)
         return str(accepted_code)
 
+    async def _upload_series_to_public_bot(
+        self,
+        *,
+        storage_message_ids: list[int],
+        captions: list[str],
+        title: str,
+        custom_code: int | None = None,
+    ) -> str | None:
+        """Serialning barcha qismlarini public botga BITTA kod ostida («Ko'p kino yuklash» rejimi) yuklaydi."""
+        if not (self.settings.upload_to_public_bot and self.settings.public_bot_username):
+            return str(custom_code) if custom_code is not None else None
+        sequential_next = await self.db.get_next_sequential_code(self.settings.next_movie_code)
+        start_code = custom_code if custom_code is not None else sequential_next
+        try:
+            accepted_code = await self.userbot.upload_storage_series_to_public_bot(
+                public_bot_username=self.settings.public_bot_username,
+                storage_chat_id=self.settings.storage_channel_id,
+                storage_message_ids=storage_message_ids,
+                captions=captions,
+                start_code=start_code,
+                series_title=title,
+            )
+        except PublicBotUploadError as exc:
+            logger.warning("Serialni public botga yuklab bo'lmadi: %s", exc)
+            await self._notify_admins(
+                f"⚠️ <b>{html.escape(title)}</b> qismlari saqlandi, lekin @{html.escape(self.settings.public_bot_username)} "
+                f"ga bitta kod bilan yuklab bo'lmadi:\n<code>{html.escape(str(exc)[:400])}</code>\n"
+                "Serial faqat shu botda ishlaydi."
+            )
+            return None
+        if custom_code is None or accepted_code >= sequential_next:
+            await self.db.set_next_sequential_code(accepted_code + 1)
+        return str(accepted_code)
+
     async def publish_from_job(
         self,
         job_id: int,
@@ -1048,9 +1095,13 @@ class MoviePipeline:
                     if not saved_episodes:
                         raise RuntimeError("Hech bir qism yuklab olinmadi")
                     first_msg_id = saved_episodes[0][1]
-                    explicit_code = await self._maybe_upload_to_public_bot(
-                        storage_message_id=first_msg_id,
-                        movie_title=movie_title,
+                    explicit_code = await self._upload_series_to_public_bot(
+                        storage_message_ids=[mid for _, mid in saved_episodes],
+                        captions=[
+                            f"🎬 {movie_title}\n📺 {opts.season}-fasl, {ep_num}-qism ({opts.quality})"
+                            for ep_num, _ in saved_episodes
+                        ],
+                        title=movie_title,
                         custom_code=custom_code,
                     )
 
@@ -1255,21 +1306,15 @@ class MoviePipeline:
         await self.db.increment_daily_asilmedia_count(len(saved_episodes))
 
         first_msg_id = saved_episodes[0][2]
-        uploaded_codes: list[str] = []
-        if self.settings.upload_to_public_bot and self.settings.public_bot_username:
-            for season_n, ep_n, msg_id in saved_episodes:
-                try:
-                    code_str = await self._maybe_upload_to_public_bot(
-                        storage_message_id=msg_id,
-                        movie_title=f"{movie_title} ({season_n}-fasl {ep_n}-qism)",
-                    )
-                    if code_str:
-                        uploaded_codes.append(code_str)
-                except Exception as exc:
-                    logger.warning("Public bot upload stopped at %s-fasl %s-qism: %s", season_n, ep_n, exc)
-                    break
-
-        primary_code = uploaded_codes[0] if uploaded_codes else None
+        # Barcha qismlar BITTA kod ostida (public botning «Ko'p kino yuklash» rejimi).
+        primary_code = await self._upload_series_to_public_bot(
+            storage_message_ids=[mid for _, _, mid in saved_episodes],
+            captions=[
+                f"🎬 {movie_title}\n📺 {season_n}-fasl, {ep_n}-qism ({self.preferred_quality})"
+                for season_n, ep_n, _ in saved_episodes
+            ],
+            title=movie_title,
+        )
         movie_record = await self.db.save_movie(
             title=movie_title,
             year=selected_result.year if selected_result else identification.year,
@@ -1290,19 +1335,31 @@ class MoviePipeline:
 
         if post_to_channel:
             display_title = (
-                selected_result.title
-                if (selected_result and not job.clip_file_id)
+                display_site_title(selected_result.title)
+                if selected_result
                 else _safe_title(identification)
             )
-            extra_info = f"📺 Jami yuklangan qismlar: {len(saved_episodes)} ta"
-            if len(uploaded_codes) > 1:
-                extra_info += f"\n🔢 @{self.channel_bot_username} kodlari: {uploaded_codes[0]}–{uploaded_codes[-1]}"
-            desc = f"{identification.description_uz}\n{extra_info}".strip()
+            extra_info = f"📺 Jami yuklangan qismlar: {len(saved_episodes)} ta (hammasi bitta kod ostida)"
+            is_recommendation = bool(
+                selected_result is not None
+                and job.group_message_id
+                and not self._is_exact(identification, selected_result)
+            )
+            notice: str | None = None
+            description = identification.description_uz
+            if is_recommendation:
+                notice = (
+                    f"Diqqat: bu lavhadagi «{_safe_title(identification)}» emas, "
+                    "bizning tavsiyamiz holos."
+                )
+                description = ""
+            desc = f"{description}\n{extra_info}".strip()
             caption = build_channel_caption(
                 title=display_title,
                 description_uz=desc,
                 movie_code=movie_record.code,
                 bot_username=self.channel_bot_username,
+                notice=notice,
             )
             reply_markup: InlineKeyboardMarkup | None = None
             if movie_record.code:
@@ -1318,7 +1375,7 @@ class MoviePipeline:
                     buttons.append(
                         [
                             InlineKeyboardButton(
-                                text="🎬 Tomosha qilish (1-qism)",
+                                text="🎬 Tomosha qilish",
                                 url=f"https://t.me/{self.channel_bot_username}?start={movie_record.code}",
                             )
                         ]
