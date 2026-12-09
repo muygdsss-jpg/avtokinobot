@@ -37,6 +37,7 @@ from src.pipeline import (
     MoviePipeline,
     build_admin_review_keyboard,
     build_admin_review_text,
+    is_rate_limit_error,
     is_unavailable_error,
     parse_download_options,
 )
@@ -191,7 +192,12 @@ def create_router(
     async def _reply_publish_error(target: Message, job_id: int, exc: Exception) -> None:
         """Xatolikni adminga ko'rsatadi; tugmalarni qaytaradi, kerak bo'lsa o'zbekcha havola yuboradi."""
         extra = ""
-        if is_unavailable_error(exc):
+        if is_rate_limit_error(exc):
+            extra = (
+                "\n\n⏳ Asilmedia boti vaqtincha cheklov qo'ydi («biroz sekinroq»). "
+                "1–2 daqiqa kutib, natijani qayta tanlang."
+            )
+        elif is_unavailable_error(exc):
             link: str | None = None
             try:
                 link = await pipeline.send_uzbek_link_for_job(job_id)
