@@ -53,8 +53,12 @@ class Settings(BaseSettings):
     # Asilmediada topilmasa Google orqali o'zbekcha sahifa qidirish (.env: UZBEK_LINK_SEARCH=false bilan o'chiriladi)
     uzbek_link_search: bool = True
 
-    # Avto rejimda: nomi shu darajadan (0..1) o'xshash bo'lsagina admin tasdig'isiz yuklanadi (.env: AUTO_MATCH_THRESHOLD=0.85)
-    auto_match_threshold: float = 0.85
+    # Avto rejimda: nomi shu darajadan (0..1) o'xshash bo'lsagina admin tasdig'isiz yuklanadi (.env: AUTO_MATCH_THRESHOLD=0.95). Shu darajadan past bo'lsa, natija «tavsiya» hisoblanadi
+    auto_match_threshold: float = 0.95
+
+    # Asilmedia boti «Biroz sekinroq» desa: necha soniya kutib, necha marta qayta uriniladi
+    rate_limit_wait_sec: int = 65
+    rate_limit_retries: int = 3
 
     # Behavior & Paths
     work_mode: Literal["hybrid", "auto"] = "hybrid"
