@@ -17,9 +17,17 @@ from src.db import Database, UserbotAccountRecord
 
 logger = logging.getLogger(__name__)
 
+# Asilmedia boti «Biroz sekinroq. Bir daqiqadan so'ng urinib ko'ring» desa
+RATE_LIMIT_WAIT_SEC = 65
+RATE_LIMIT_RETRIES = 3
+
 
 class AsilmediaBotError(RuntimeError):
     """Raised when Asilmedia bot cannot provide the requested movie."""
+
+
+class AsilmediaRateLimitError(AsilmediaBotError):
+    """Raised when Asilmedia bot asks to slow down ("Biroz sekinroq...")."""
 
 
 class AsilmediaDailyLimitError(AsilmediaBotError):
@@ -98,11 +106,19 @@ _QUALITY_ANY_RE = re.compile(
 )
 _NEXT_PAGE_RE = re.compile(r"(?:keyingi(?!\s*qism)|oldinga|next|➡|▶|⏭|>>|→)")
 _NEXT_EPISODE_RE = re.compile(r"keyingi\s*qism", re.IGNORECASE)
+_APOS_RE = re.compile(r"[ʻʼ‘’`´]")
+_TOTAL_COUNT_RE = re.compile(r"jami:?\s*(\d+)", re.IGNORECASE)
 
 
 def is_asilmedia_limit_message(text: str) -> bool:
     low = text.lower()
     return any(kw in low for kw in _DAILY_LIMIT_KEYWORDS)
+
+
+def is_asilmedia_rate_limit_message(text: str) -> bool:
+    """«⏳ Biroz sekinroq. Bir daqiqadan so'ng urinib ko'ring.» kabi vaqtinchalik cheklov."""
+    low = _APOS_RE.sub("'", text.lower())
+    return "sekinroq" in low or ("daqiqadan so" in low and "urinib" in low)
 
 
 def parse_asilmedia_limit_wait_seconds(text: str, default_seconds: int = 12 * 3600) -> int:
@@ -330,6 +346,25 @@ async def _wait_next_bot_event(conv: Any, timeout: float = 35.0) -> Message:
     return finished.result()
 
 
+def _norm_text(text: str | None) -> str:
+    """Kichik harf + barcha apostrof turlari bir xil (g'azab, g‘azab, gʻazab ...)."""
+    return _APOS_RE.sub("'", (text or "").lower())
+
+
+def _find_button_pos(msg: Message | None, keyword: str) -> tuple[int, int] | None:
+    """Xabar tugmalari ichidan matni `keyword` ni o'z ichiga olganini topadi (havolali tugmalarsiz)."""
+    if msg is None or not msg.buttons:
+        return None
+    kw = _norm_text(keyword)
+    for r_idx, row in enumerate(msg.buttons):
+        for c_idx, btn in enumerate(row):
+            if getattr(btn, "url", None):
+                continue
+            if kw in _norm_text(getattr(btn, "text", "")):
+                return r_idx, c_idx
+    return None
+
+
 class UserbotService:
     """Telethon userbot for downloading clips and fetching movies/series from Asilmedia's bot."""
 
@@ -465,6 +500,10 @@ class UserbotService:
             if is_asilmedia_limit_message(msg_text):
                 wait_sec = parse_asilmedia_limit_wait_seconds(msg_text)
                 raise AsilmediaDailyLimitError(msg_text[:280], retry_after_seconds=wait_sec)
+            if is_asilmedia_rate_limit_message(msg_text):
+                raise AsilmediaRateLimitError(
+                    f"@{bot_username} cheklov qo'ydi (biroz sekinroq). Oxirgi javob: {msg_text[:200]}"
+                )
 
             picked = (
                 pick_navigation_button(
@@ -523,7 +562,7 @@ class UserbotService:
             f"@{bot_username} video fayl yubormadi. Oxirgi javob: {(msg.raw_text or '')[:200]}"
         )
 
-    async def _fetch_single_video_unlocked(
+    async def _fetch_single_video_once(
         self,
         *,
         bot_username: str,
@@ -560,6 +599,24 @@ class UserbotService:
                 relay_service=relay_service,
             )
             return sent_id
+
+    async def _fetch_single_video_unlocked(self, **kwargs: Any) -> int:
+        """Bitta videoni oladi; Asilmedia «sekinroq» desa, kutib qayta urinadi."""
+        for attempt in range(1, RATE_LIMIT_RETRIES + 1):
+            try:
+                return await self._fetch_single_video_once(**kwargs)
+            except AsilmediaRateLimitError as exc:
+                if attempt >= RATE_LIMIT_RETRIES:
+                    raise
+                logger.warning(
+                    "Asilmedia boti cheklov qo'ydi (%s, urinish %d/%d); %d soniya kutiladi",
+                    self.label,
+                    attempt,
+                    RATE_LIMIT_RETRIES,
+                    RATE_LIMIT_WAIT_SEC,
+                )
+                await asyncio.sleep(RATE_LIMIT_WAIT_SEC)
+        raise AsilmediaRateLimitError("Asilmedia boti cheklov qo'ydi")  # pragma: no cover
 
     async def fetch_movie_to_storage(
         self,
@@ -664,6 +721,7 @@ class UserbotService:
         """
         Walk through seasons/episodes using fast '⏩ Keyingi qism' chaining when available,
         falling back to /start navigation on season transitions.
+        Asilmedia «Biroz sekinroq» desa, kutib shu qismni qayta urinadi.
         """
         if not start_payload and not fallback_query:
             raise ValueError("Either start_payload or fallback_query must be provided")
@@ -673,6 +731,67 @@ class UserbotService:
         media_ids = seen_media_ids if seen_media_ids is not None else set()
         stop_reason: str | None = None
 
+        active_conv: Any = None
+        last_video_msg: Message | None = None
+
+        async def _close_conv() -> None:
+            nonlocal active_conv
+            if active_conv is not None:
+                try:
+                    await active_conv.__aexit__(None, None, None)
+                except Exception:
+                    pass
+                active_conv = None
+
+        async def _fetch_episode(season: int, ep: int) -> tuple[int, Message]:
+            nonlocal active_conv
+            caption = f"🎬 {base_title}\n📺 {season}-fasl, {ep}-qism ({preferred_quality})"
+            next_ep_btn = (
+                _find_next_episode_button(last_video_msg.buttons)
+                if last_video_msg is not None and active_conv is not None
+                else None
+            )
+            if next_ep_btn is not None and last_video_msg is not None:
+                r_idx, c_idx, btn_label = next_ep_btn
+                logger.info("Fast-chaining @%s via %r", bot_username, btn_label)
+                await last_video_msg.click(r_idx, c_idx)
+                next_msg = await _wait_next_bot_event(active_conv, timeout=40)
+                return await self._step_until_video(
+                    conv=active_conv,
+                    initial_msg=next_msg,
+                    bot_username=bot_username,
+                    storage_chat_id=storage_chat_id,
+                    preferred_quality=preferred_quality,
+                    target_season=season,
+                    target_episode=ep,
+                    storage_caption=caption,
+                    strict_match=True,
+                    seen_media_ids=media_ids,
+                    relay_service=relay_service,
+                )
+
+            await _close_conv()
+            active_conv = self.client.conversation(bot_username, timeout=45)
+            await active_conv.__aenter__()
+            if start_payload:
+                await active_conv.send_message(f"/start {start_payload}")
+            else:
+                await active_conv.send_message(str(fallback_query))
+            first_msg = await active_conv.get_response(timeout=30)
+            return await self._step_until_video(
+                conv=active_conv,
+                initial_msg=first_msg,
+                bot_username=bot_username,
+                storage_chat_id=storage_chat_id,
+                preferred_quality=preferred_quality,
+                target_season=season,
+                target_episode=ep,
+                storage_caption=caption,
+                strict_match=(season > 1 or ep > 1),
+                seen_media_ids=media_ids,
+                relay_service=relay_service,
+            )
+
         async with self._bot_lock:
             for season in range(start_season, max_seasons + 1):
                 if len(saved) >= max_episodes:
@@ -680,63 +799,35 @@ class UserbotService:
 
                 ep_begin = start_episode if season == start_season else 1
                 season_count = 0
-                last_video_msg: Message | None = None
-                active_conv: Any = None
+                last_video_msg = None
 
                 try:
                     for ep in range(ep_begin, 200):
                         if len(saved) >= max_episodes:
                             break
 
-                        caption = f"🎬 {base_title}\n📺 {season}-fasl, {ep}-qism ({preferred_quality})"
                         try:
-                            next_ep_btn = (
-                                _find_next_episode_button(last_video_msg.buttons)
-                                if last_video_msg is not None and active_conv is not None
-                                else None
-                            )
-                            if next_ep_btn is not None and last_video_msg is not None:
-                                r_idx, c_idx, btn_label = next_ep_btn
-                                logger.info("Fast-chaining @%s via %r", bot_username, btn_label)
-                                await last_video_msg.click(r_idx, c_idx)
-                                next_msg = await _wait_next_bot_event(active_conv, timeout=40)
-                                msg_id, video_msg = await self._step_until_video(
-                                    conv=active_conv,
-                                    initial_msg=next_msg,
-                                    bot_username=bot_username,
-                                    storage_chat_id=storage_chat_id,
-                                    preferred_quality=preferred_quality,
-                                    target_season=season,
-                                    target_episode=ep,
-                                    storage_caption=caption,
-                                    strict_match=True,
-                                    seen_media_ids=media_ids,
-                                    relay_service=relay_service,
-                                )
-                            else:
-                                if active_conv is not None:
-                                    await active_conv.__aexit__(None, None, None)
-                                    active_conv = None
-                                active_conv = self.client.conversation(bot_username, timeout=45)
-                                await active_conv.__aenter__()
-                                if start_payload:
-                                    await active_conv.send_message(f"/start {start_payload}")
-                                else:
-                                    await active_conv.send_message(str(fallback_query))
-                                first_msg = await active_conv.get_response(timeout=30)
-                                msg_id, video_msg = await self._step_until_video(
-                                    conv=active_conv,
-                                    initial_msg=first_msg,
-                                    bot_username=bot_username,
-                                    storage_chat_id=storage_chat_id,
-                                    preferred_quality=preferred_quality,
-                                    target_season=season,
-                                    target_episode=ep,
-                                    storage_caption=caption,
-                                    strict_match=(season > 1 or ep > 1),
-                                    seen_media_ids=media_ids,
-                                    relay_service=relay_service,
-                                )
+                            attempt = 0
+                            while True:
+                                try:
+                                    msg_id, video_msg = await _fetch_episode(season, ep)
+                                    break
+                                except AsilmediaRateLimitError:
+                                    attempt += 1
+                                    if attempt >= RATE_LIMIT_RETRIES:
+                                        raise
+                                    logger.warning(
+                                        "Asilmedia boti cheklov qo'ydi (%s-fasl %s-qism, urinish %d/%d); "
+                                        "%d soniya kutiladi",
+                                        season,
+                                        ep,
+                                        attempt,
+                                        RATE_LIMIT_RETRIES,
+                                        RATE_LIMIT_WAIT_SEC,
+                                    )
+                                    last_video_msg = None
+                                    await _close_conv()
+                                    await asyncio.sleep(RATE_LIMIT_WAIT_SEC)
 
                             last_video_msg = video_msg
                             saved.append((season, ep, msg_id))
@@ -755,11 +846,7 @@ class UserbotService:
                                 return saved, stop_reason
                             raise
                 finally:
-                    if active_conv is not None:
-                        try:
-                            await active_conv.__aexit__(None, None, None)
-                        except Exception:
-                            pass
+                    await _close_conv()
 
                 if season_count == 0:
                     break
@@ -885,6 +972,196 @@ class UserbotService:
                     break
 
                 return accepted_code
+
+    # ------------------------------------------------------------------
+    # Serialni BITTA kod ostida yuklash: public bot «📦 Ko'p kino yuklash» rejimi
+    # ------------------------------------------------------------------
+    async def _last_msg_id(self, bot_username: str) -> int:
+        msgs = await self.client.get_messages(bot_username, limit=1)
+        return msgs[0].id if msgs else 0
+
+    async def _poll_new_bot_message(
+        self,
+        bot_username: str,
+        min_id: int,
+        *,
+        timeout: float = 30.0,
+    ) -> Message:
+        """`min_id` dan keyin botdan kelgan eng oxirgi yangi xabarni kutadi."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            msgs = await self.client.get_messages(bot_username, limit=6)
+            incoming = [m for m in msgs if not m.out and m.id > min_id]
+            if incoming:
+                return max(incoming, key=lambda m: m.id)
+            await asyncio.sleep(1.2)
+        raise PublicBotUploadError(f"@{bot_username} {int(timeout)} soniya ichida javob bermadi")
+
+    async def _press_menu_button(
+        self,
+        conv: Any,
+        last_msg: Message | None,
+        keyword: str,
+        fallback_text: str,
+    ) -> Message:
+        """Reply-menyudagi tugmani (matni `keyword` ni o'z ichiga olgan) bosadi: tugma matnini yuboradi."""
+        text_to_send = fallback_text
+        pos = _find_button_pos(last_msg, keyword)
+        if pos is not None and last_msg is not None:
+            text_to_send = (getattr(last_msg.buttons[pos[0]][pos[1]], "text", "") or fallback_text).strip()
+        await conv.send_message(text_to_send)
+        return await conv.get_response(timeout=30)
+
+    async def upload_storage_series_to_public_bot(
+        self,
+        *,
+        public_bot_username: str,
+        storage_chat_id: int,
+        storage_message_ids: list[int],
+        start_code: int,
+        series_title: str,
+        captions: list[str] | None = None,
+        max_code_attempts: int = 15,
+    ) -> int:
+        """
+        Serialning barcha qismlarini public botga BITTA kod ostida yuklaydi:
+        /start -> 🗄️ Boshqaruv -> 🎬 Kinolar -> 📦 Ko'p kino yuklash -> videolar ketma-ket ->
+        «✅ Yakunlash» -> kod -> «🔓 Hammaga».
+        Qabul qilingan kodni qaytaradi.
+        """
+        if not storage_message_ids:
+            raise PublicBotUploadError("Yuklash uchun qismlar yo'q")
+
+        await self._ensure_connected()
+        stored = await self.client.get_messages(storage_chat_id, ids=storage_message_ids)
+        medias: list[Any] = []
+        for mid, stored_msg in zip(storage_message_ids, stored):
+            if stored_msg is None or not stored_msg.media:
+                raise PublicBotUploadError(f"Storage message {mid} in {storage_chat_id} has no media")
+            medias.append(stored_msg.media)
+        total = len(medias)
+
+        async with self._bot_lock:
+            async with self.client.conversation(public_bot_username, timeout=60) as conv:
+                await conv.send_message("/start")
+                msg = await conv.get_response(timeout=30)
+                msg = await self._press_menu_button(conv, msg, "boshqaruv", "🗄️ Boshqaruv")
+                low = _norm_text(msg.raw_text)
+                if "admin" not in low and "bo'lim" not in low and "bolim" not in low:
+                    raise PublicBotUploadError(
+                        f"@{public_bot_username} admin paneli ochilmadi: {(msg.raw_text or '')[:200]}"
+                    )
+                msg = await self._press_menu_button(conv, msg, "kinolar", "🎬 Kinolar")
+                msg = await self._press_menu_button(conv, msg, "ko'p kino", "📦 Ko'p kino yuklash")
+                low = _norm_text(msg.raw_text)
+                if "ko'p kino" not in low and "ketma-ket" not in low:
+                    raise PublicBotUploadError(
+                        f"@{public_bot_username} «Ko'p kino yuklash» rejimini ochmadi: {(msg.raw_text or '')[:200]}"
+                    )
+
+                # 1) Videolarni ketma-ket yuboramiz (har biridan keyin botning tasdig'ini kutamiz).
+                for idx, media in enumerate(medias, start=1):
+                    caption = (
+                        captions[idx - 1]
+                        if captions and idx - 1 < len(captions) and captions[idx - 1]
+                        else f"🎬 {series_title}\n📺 {idx}-qism"
+                    )
+                    await conv.send_file(media, caption=caption[:1024])
+                    try:
+                        await _wait_next_bot_event(conv, timeout=60)
+                    except asyncio.TimeoutError:
+                        logger.warning("@%s %d/%d video uchun tasdiq bermadi", public_bot_username, idx, total)
+                    await asyncio.sleep(0.6)
+
+            # 2) «✅ Yakunlash (N)» tugmasi bor eng oxirgi xabarni topamiz (hammasi qabul qilinishini kutib).
+            finish_msg: Message | None = None
+            accepted_count: int | None = None
+            for _ in range(12):
+                recent = await self.client.get_messages(public_bot_username, limit=15)
+                for m in recent:  # eng yangisidan boshlab
+                    if not m.out and _find_button_pos(m, "yakunlash") is not None:
+                        finish_msg = m
+                        count_match = _TOTAL_COUNT_RE.search(m.raw_text or "")
+                        accepted_count = int(count_match.group(1)) if count_match else None
+                        if accepted_count is None:
+                            btn_pos = _find_button_pos(m, "yakunlash")
+                            btn_text = getattr(m.buttons[btn_pos[0]][btn_pos[1]], "text", "") if btn_pos else ""
+                            digits = re.search(r"\((\d+)\)", btn_text)
+                            accepted_count = int(digits.group(1)) if digits else None
+                        break
+                if finish_msg is not None and (accepted_count is None or accepted_count >= total):
+                    break
+                await asyncio.sleep(3)
+
+            if finish_msg is None:
+                raise PublicBotUploadError(f"@{public_bot_username} da «Yakunlash» tugmasi topilmadi")
+            if accepted_count is not None and accepted_count < total:
+                raise PublicBotUploadError(
+                    f"@{public_bot_username} faqat {accepted_count}/{total} video qabul qildi; yuklash to'xtatildi"
+                )
+
+            # 3) Yakunlash -> kod so'raydi.
+            min_id = await self._last_msg_id(public_bot_username)
+            pos = _find_button_pos(finish_msg, "yakunlash")
+            assert pos is not None
+            await finish_msg.click(pos[0], pos[1])
+            reply = await self._poll_new_bot_message(public_bot_username, min_id, timeout=30)
+            if "kod" not in _norm_text(reply.raw_text):
+                raise PublicBotUploadError(
+                    f"@{public_bot_username} kod so'ramadi: {(reply.raw_text or '')[:200]}"
+                )
+
+            # 4) Kodni yuboramiz (band bo'lsa, keyingisini sinaymiz).
+            accepted_code: int | None = None
+            candidate_code = start_code
+            for _ in range(max_code_attempts):
+                sent = await self.client.send_message(public_bot_username, str(candidate_code))
+                reply = await self._poll_new_bot_message(public_bot_username, sent.id, timeout=30)
+                reply_low = _norm_text(reply.raw_text)
+                if "holatini tanlang" in reply_low or _find_button_pos(reply, "hammaga") is not None:
+                    accepted_code = candidate_code
+                    break
+                if any(w in reply_low for w in ("band", "mavjud", "allaqachon", "boshqa kod")):
+                    logger.info("Code %s is taken in @%s, trying %s", candidate_code, public_bot_username, candidate_code + 1)
+                    candidate_code += 1
+                    continue
+                raise PublicBotUploadError(
+                    f"@{public_bot_username} kodni qabul qilmadi ({candidate_code}): {(reply.raw_text or '')[:200]}"
+                )
+            if accepted_code is None:
+                raise PublicBotUploadError(
+                    f"@{public_bot_username} da bo'sh kod topilmadi ({start_code}..{candidate_code})"
+                )
+
+            # 5) «🔓 Hammaga» ni tanlaymiz.
+            hammaga_pos = _find_button_pos(reply, "hammaga")
+            if hammaga_pos is None:
+                raise PublicBotUploadError("«Hammaga» tugmasi topilmadi")
+            min_id = await self._last_msg_id(public_bot_username)
+            await reply.click(hammaga_pos[0], hammaga_pos[1])
+
+            # 6) Yakuniy javobni tekshiramiz (nom so'rasa, beramiz).
+            for _ in range(4):
+                await asyncio.sleep(3)
+                recent = await self.client.get_messages(public_bot_username, limit=6)
+                texts = [_norm_text(m.raw_text) for m in recent if not m.out and m.id > min_id]
+                joined = " ".join(texts)
+                if any(w in joined for w in ("yuklandi", "saqlandi", "muvaffaqiyatli", "qo'shildi", "tayyor")):
+                    logger.info("Uploaded series (%d videos) code=%s to @%s", total, accepted_code, public_bot_username)
+                    return accepted_code
+                if any(w in joined for w in ("nomini", "nom kiriting", "tavsif", "izoh")):
+                    sent = await self.client.send_message(public_bot_username, series_title)
+                    min_id = sent.id
+                    continue
+                break
+
+            logger.warning(
+                "Serial kod=%s ga yuklandi, lekin yakuniy tasdiq matni tanilmadi (@%s)",
+                accepted_code,
+                public_bot_username,
+            )
+            return accepted_code
 
 
 class UserbotPool:
@@ -1022,6 +1299,9 @@ class UserbotPool:
 
     async def upload_storage_movie_to_public_bot(self, **kwargs: Any) -> int:
         return await self.primary.upload_storage_movie_to_public_bot(**kwargs)
+
+    async def upload_storage_series_to_public_bot(self, **kwargs: Any) -> int:
+        return await self.primary.upload_storage_series_to_public_bot(**kwargs)
 
     async def fetch_movie_to_storage(self, **kwargs: Any) -> int:
         candidates = await self._available_candidates()
