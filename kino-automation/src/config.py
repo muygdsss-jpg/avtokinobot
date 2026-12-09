@@ -58,7 +58,7 @@ class Settings(BaseSettings):
 
     # Asilmedia boti «Biroz sekinroq» desa: necha soniya kutib, necha marta qayta uriniladi
     rate_limit_wait_sec: int = 65
-    rate_limit_retries: int = 3
+    rate_limit_retries: int = 1  # userbot_client.py o'zi 3 marta kutib qayta urinadi; 1 = qo'shimcha urinish yo'q
 
     # Behavior & Paths
     work_mode: Literal["hybrid", "auto"] = "hybrid"
