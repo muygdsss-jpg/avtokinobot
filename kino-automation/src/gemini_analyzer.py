@@ -120,6 +120,10 @@ class MovieIdentification(BaseModel):
         default_factory=list,
         description="Up to 4 main actors. Empty list if unknown.",
     )
+    is_upcoming: bool = Field(
+        default=False,
+        description="True only if the movie is announced but NOT yet released (future premiere) as far as you know.",
+    )
 
 
 DEFAULT_IDENTIFY_PROMPT = """
@@ -132,6 +136,7 @@ Videodagi kadrlar, aktyorlar, nutq/dialog, subtitrlar, musiqa va sahnaga qarab:
 4. Kanalga post qo'yish uchun o'zbek tilida qisqa, spoylersiz 1-2 gapli tavsif (`description_uz`) yozing.
 5. Adminga tushunarli bo'lishi uchun nega aynan shu kino deb topganingizni qisqacha (`reasoning_uz`) yozing.
 6. Kino haqida qo'shimcha ma'lumot bering: janr (`genre_uz`, o'zbekcha), davlat (`country_uz`, o'zbekcha), rejissyor (`director`) va 4 tagacha asosiy aktyor (`main_cast`). Bu ma'lumotlarni aniq bilmasangiz, bo'sh qoldiring — o'ylab topmang.
+7. Agar kino e'lon qilingan, lekin hali premyerasi bo'lmagan bo'lsa (bilishingizcha), `is_upcoming=true` qiling; aks holda `false`.
 
 Agar video umuman kino/serial bo'lmasa yoki aniqlab bo'lmasa, `is_movie_clip=false` yoki `confidence="low"` qilib qaytaring, taxminiy nom o'ylab topmang.
 """.strip()
