@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ from src.asilmedia_client import AsilmediaClient, AsilmediaMovieDetails, Asilmed
 from src.config import Settings
 from src.db import Database, JobRecord, MovieRecord
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
-from src.matching import result_similarity
+from src.matching import display_site_title, is_exact_match, result_similarity
 from src.userbot_client import UserbotPool, UserbotService
 from src.web_search import find_uzbek_movie_link
 
@@ -91,8 +93,16 @@ def _truncate_plain(text: str, limit: int) -> str:
     return text[: max(0, limit - 3)].rstrip() + "..."
 
 
+def is_rate_limit_error(exc: BaseException) -> bool:
+    """@asilmediabot «Biroz sekinroq. Bir daqiqadan so'ng urinib ko'ring» degan holat."""
+    msg = str(exc).lower()
+    return "sekinroq" in msg or "daqiqadan so" in msg
+
+
 def is_unavailable_error(exc: BaseException) -> bool:
     """@asilmediabot kinoni bermagan (video yubormagan / 'kino topilmadi') holatini aniqlaydi."""
+    if is_rate_limit_error(exc):
+        return False
     msg = str(exc).lower()
     return "yubormadi" in msg or "oxirgi javob" in msg
 
@@ -135,6 +145,7 @@ def build_channel_caption(
     movie_code: str | None,
     bot_username: str,
     max_length: int = 1024,
+    notice: str | None = None,
 ) -> str:
     """Format the channel post caption without ever slicing HTML tags."""
     footer_lines: list[str] = []
@@ -145,6 +156,8 @@ def build_channel_caption(
     footer = "\n".join(footer_lines)
 
     safe_title = f"🎬 <b>{html.escape(_truncate_plain(title, 200))}</b>"
+    if notice:
+        safe_title += f"\n⚠️ <b>{html.escape(_truncate_plain(notice, 300))}</b>"
     if not description_uz.strip():
         return f"{safe_title}{footer}"
 
@@ -169,7 +182,7 @@ def build_channel_keyboard(movie_code: str, bot_username: str) -> InlineKeyboard
 
 def build_group_info_text(
     identification: MovieIdentification,
-    footer: str = "⏳ Tez orada yuklab beriladi.",
+    footer: str = "🔎 Asilmediadan qidirilmoqda...",
 ) -> str:
     """Guruhga yuboriladigan kino haqidagi ma'lumot kartochkasi (admin tasdiqlashidan oldin)."""
     lines = [
@@ -177,6 +190,8 @@ def build_group_info_text(
         "",
         f"🎬 <b>{html.escape(_safe_title(identification))}</b>",
     ]
+    if identification.confidence == "low":
+        lines.append("❓ Aniqlik past: nom taxminiy")
     if identification.is_series:
         parts = ["Serial"]
         if identification.season:
@@ -209,6 +224,7 @@ def build_admin_review_text(
     next_code: int | None = None,
     fallback_url: str | None = None,
     note: str | None = None,
+    exact_threshold: float = 0.95,
 ) -> str:
     title = _safe_title(identification)
     conf_emoji = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(identification.confidence, "⚪")
@@ -234,8 +250,12 @@ def build_admin_review_text(
     lines.append("")
     if results:
         lines.append("🔎 <b>Topilgan kinolar (yuklash uchun tugmani bosing):</b>")
+        lines.append("✅ aniq mos · ⚠️ tavsiya (boshqa kino bo'lishi mumkin)")
         for idx, item in enumerate(results, start=1):
-            pct = f" — {int(item.score * 100)}% mos" if 0.0 <= item.score <= 1.0 else ""
+            pct = ""
+            if 0.0 <= item.score <= 1.0:
+                exact = is_exact_match(item.score, exact_threshold, identification.year, item.title, item.year)
+                pct = f" — ✅ {int(item.score * 100)}% mos" if exact else f" — ⚠️ tavsiya, {int(item.score * 100)}% mos"
             lines.append(f"{idx}. {html.escape(_truncate_plain(item.title, 90))}{pct}")
     else:
         lines.append("⚠️ Saytda avtomatik natija topilmadi. «🤖 Botdan nom bilan» tugmasini bosib ko'ring.")
@@ -380,6 +400,86 @@ class MoviePipeline:
                 logger.warning("Bot API download failed, falling back to Userbot: %s", exc)
 
         return await self.userbot.download_group_video(group_chat_id, group_message_id, dest_path)
+
+    def _is_exact(self, identification: MovieIdentification, item: AsilmediaSearchResult) -> bool:
+        """Natija «aniq o'sha kino»mi (nom, yil va o'zbek tili belgisi bo'yicha)."""
+        return is_exact_match(
+            item.score,
+            self.settings.auto_match_threshold,
+            identification.year,
+            item.title,
+            item.year,
+        )
+
+    @staticmethod
+    def _is_upcoming(identification: MovieIdentification) -> bool:
+        current_year = datetime.now(timezone.utc).year
+        return bool(identification.is_upcoming or (identification.year and identification.year > current_year))
+
+    def _outcome_footer(
+        self,
+        identification: MovieIdentification,
+        results: list[AsilmediaSearchResult],
+        has_exact: bool,
+        fallback_url: str | None,
+        upcoming: bool,
+        will_auto: bool,
+    ) -> str:
+        """Qidiruv natijasiga qarab guruhdagi xabarning oxirgi qatori."""
+        if has_exact:
+            if will_auto:
+                return "⏳ Tez orada yuklab beriladi."
+            return "⏳ Admin tasdiqlagach tez orada yuklab beriladi."
+        if fallback_url:
+            return (
+                "🌐 <b>Asilmediada aniq mos kino yo'q.</b> O'zbekcha versiyasini shu saytda ko'rishingiz mumkin:\n"
+                f"🔗 {html.escape(fallback_url)}"
+            )
+        if upcoming:
+            when = f" ({identification.year}-yil)" if identification.year else ""
+            return (
+                f"🕒 <b>Ehtimol, bu kino hali chiqmagan</b>{when}. "
+                "Chiqib, o'zbekcha tarjimasi paydo bo'lgach yuklab beramiz."
+            )
+        if results:
+            return (
+                "ℹ️ <b>Aniq mos kino topilmadi.</b> Admin tekshiradi; "
+                "eng yaqin variantlar faqat tavsiya sifatida ko'rsatiladi."
+            )
+        if self.settings.uzbek_link_search:
+            return (
+                "😔 <b>Kino Asilmediada ham, internetda ham o'zbek tilida topilmadi.</b> "
+                "Ehtimol, o'zbekcha tarjimasi hali chiqmagan."
+            )
+        return "😔 <b>Kino Asilmediada topilmadi.</b>"
+
+    @staticmethod
+    def _unavailable_footer(fallback_url: str | None) -> str:
+        if fallback_url:
+            return (
+                "ℹ️ <b>Kino topildi, lekin Asilmedia boti uni hozircha bermayapti.</b> "
+                f"O'zbekcha versiyasi:\n🔗 {html.escape(fallback_url)}"
+            )
+        return "ℹ️ <b>Kino topildi, lekin Asilmedia boti uni hozircha bermayapti.</b> Admin ko'rib chiqadi."
+
+    async def _retry_rate_limit(self, func: Any, **kwargs: Any) -> Any:
+        """Asilmedia boti «Biroz sekinroq» desa, kutib qayta urinadi."""
+        attempts = max(1, self.settings.rate_limit_retries)
+        wait = self.settings.rate_limit_wait_sec
+        for attempt in range(1, attempts + 1):
+            try:
+                return await func(**kwargs)
+            except Exception as exc:
+                if not is_rate_limit_error(exc) or attempt >= attempts:
+                    raise
+                logger.warning(
+                    "Asilmedia boti cheklov qo'ydi (urinish %d/%d); %d soniya kutiladi", attempt, attempts, wait
+                )
+                await self._notify_admins(
+                    f"⏳ Asilmedia boti «biroz sekinroq» dedi. {wait} soniyadan so'ng qayta uriniladi "
+                    f"({attempt}/{attempts - 1})."
+                )
+                await asyncio.sleep(wait + 2)
 
     async def _search_ranked(
         self,
@@ -580,11 +680,19 @@ class MoviePipeline:
                     gemini_data=identification.model_dump(),
                     error_message=error_text,
                 )
+                if not identification.is_movie_clip:
+                    fail_text = (
+                        "⚠️ Bu video kino yoki serial lavhasiga o‘xshamaydi, shuning uchun kinoni aniqlay olmadim."
+                    )
+                else:
+                    fail_text = (
+                        "⚠️ Kino nomini aniqlab bo‘lmadi. Admin ko‘rib chiqadi va o‘zi qidirishni boshlaydi."
+                    )
                 await self._update_group_status(
                     job.group_chat_id,
                     status_message_id,
-                    "⚠️ Kino nomini aniqlab bo‘lmadi. "
-                    "Admin bilan bog‘laning yoki kuting — admin o‘zi qidirishni boshlaydi.",
+                    fail_text,
+                    reply_to_message_id=job.group_message_id or None,
                 )
                 await self._notify_admins(
                     f"⚠️ <b>Kino nomini aniqlab bo‘lmadi</b> (#{job.id}).\n"
@@ -613,27 +721,47 @@ class MoviePipeline:
                 if q and q.strip()
             ]
             results = await self._search_ranked(identification, queries, identification.year)
+            exact_idx = [i for i, r in enumerate(results) if self._is_exact(identification, r)]
+            upcoming = self._is_upcoming(identification)
             fallback_url: str | None = None
-            if not results and self.settings.uzbek_link_search:
-                fallback_url = await self._find_and_post_link(job, identification)
+            if not exact_idx and self.settings.uzbek_link_search:
+                fallback_url = await self._find_link_quiet(identification)
             asilmedia_payload = _asilmedia_payload(queries, results, fallback_url)
 
             threshold = self.settings.auto_match_threshold
-            auto_candidates = [i for i, r in enumerate(results) if r.score >= threshold]
+            # Faqat 100% aniq natija VA Gemini ishonchi yuqori bo'lsagina avtomatik yuklanadi.
+            auto_ok = self.work_mode == "auto" and identification.confidence == "high" and not upcoming
+            auto_candidates = exact_idx if auto_ok else []
             review_note: str | None = None
 
-            if self.work_mode == "auto" and auto_candidates:
-                # Nomi juda o'xshash natijalar bo'lsa - avtomatik yuklaymiz.
+            # Guruhdagi xabarni qidiruv natijasiga mos javob bilan yangilaymiz.
+            await self._update_group_status(
+                job.group_chat_id,
+                status_message_id,
+                build_group_info_text(
+                    identification,
+                    footer=self._outcome_footer(
+                        identification, results, bool(exact_idx), fallback_url, upcoming, bool(auto_candidates)
+                    ),
+                ),
+                reply_to_message_id=job.group_message_id or None,
+            )
+
+            if auto_candidates:
                 await self.db.update_job(
                     job.id,
                     status="processing",
                     gemini_data=identification.model_dump(),
                     asilmedia_data=asilmedia_payload,
                 )
+                rate_limited = False
                 for idx in auto_candidates:
                     try:
                         await self.publish_from_job(job.id, result_index=idx)
                     except Exception as exc:
+                        if is_rate_limit_error(exc):
+                            rate_limited = True
+                            break
                         if not is_unavailable_error(exc):
                             raise
                         logger.warning("Job #%s: result #%s bot orqali berilmadi: %s", job.id, idx, exc)
@@ -646,20 +774,39 @@ class MoviePipeline:
                     )
                     return
 
-                # Barcha mos natijalar bot orqali berilmadi: havola topib, adminga yuboramiz.
-                if fallback_url is None and self.settings.uzbek_link_search:
-                    fallback_url = await self._find_and_post_link(job, identification)
-                    asilmedia_payload["fallback_url"] = fallback_url
-                review_note = (
-                    "⚠️ Avto yuklab bo'lmadi: Asilmedia boti bu kinoni bermadi. "
-                    "Boshqa natijani tanlang yoki «Boshqa kino» tugmasini bosing."
+                if rate_limited:
+                    review_note = (
+                        "⏳ Asilmedia boti vaqtincha cheklov qo'ydi (Biroz sekinroq). "
+                        "1–2 daqiqadan so'ng natijani tanlab, qayta urinib ko'ring."
+                    )
+                    footer = "⏳ Asilmedia boti vaqtincha band. Tez orada yuklab beriladi."
+                else:
+                    if fallback_url is None and self.settings.uzbek_link_search:
+                        fallback_url = await self._find_link_quiet(identification)
+                        asilmedia_payload["fallback_url"] = fallback_url
+                    review_note = (
+                        "⚠️ Avto yuklab bo'lmadi: Asilmedia boti bu kinoni bermadi. "
+                        "Boshqa natijani tanlang yoki «Boshqa kino» tugmasini bosing."
+                    )
+                    footer = self._unavailable_footer(fallback_url)
+                await self._update_group_status(
+                    job.group_chat_id,
+                    status_message_id,
+                    build_group_info_text(identification, footer=footer),
+                    reply_to_message_id=job.group_message_id or None,
                 )
             elif self.work_mode == "auto":
                 best = results[0].score if results else 0.0
-                review_note = (
-                    f"⚠️ Avto rejim: nomi yetarlicha o'xshash emas (eng yuqori: {int(best * 100)}%, "
-                    f"talab: {int(threshold * 100)}%). Tasdiqlang yoki «Boshqa kino» ni bosing."
-                )
+                if exact_idx:
+                    review_note = (
+                        "⚠️ Avto rejim: Gemini ishonchi yuqori emas yoki kino hali chiqmagan bo'lishi mumkin. "
+                        "Tasdiqlang."
+                    )
+                else:
+                    review_note = (
+                        f"⚠️ Avto rejim: aniq mos kino topilmadi (eng yuqori: {int(best * 100)}%, "
+                        f"talab: {int(threshold * 100)}%). Natijalar — faqat tavsiya."
+                    )
 
             await self.db.update_job(
                 job.id,
@@ -722,6 +869,7 @@ class MoviePipeline:
             next_code=next_code,
             fallback_url=fallback_url,
             note=note,
+            exact_threshold=self.settings.auto_match_threshold,
         )
         keyboard = build_admin_review_keyboard(job_id, results)
         fits_caption = len(caption) <= 1024
@@ -885,7 +1033,8 @@ class MoviePipeline:
 
             if start_payload or fallback_query:
                 if opts.episode_end > opts.episode_start:
-                    saved_episodes = await self.userbot.fetch_episode_range_to_storage(
+                    saved_episodes = await self._retry_rate_limit(
+                        self.userbot.fetch_episode_range_to_storage,
                         bot_username=bot_username,
                         storage_chat_id=self.settings.storage_channel_id,
                         start_payload=start_payload,
@@ -924,7 +1073,8 @@ class MoviePipeline:
                             storage_message_id=msg_id,
                         )
                 else:
-                    storage_msg_id = await self.userbot.fetch_movie_to_storage(
+                    storage_msg_id = await self._retry_rate_limit(
+                        self.userbot.fetch_movie_to_storage,
                         bot_username=bot_username,
                         storage_chat_id=self.settings.storage_channel_id,
                         start_payload=start_payload,
@@ -959,17 +1109,33 @@ class MoviePipeline:
                     )
 
         channel_bot = self.channel_bot_username
-        display_title = (
-            selected_result.title
-            if (selected_result and not job.clip_file_id)
-            else _safe_title(identification)
+        # Lavhadan aniqlangan kino (job.group_message_id bor) bilan yuklangan kino aniq mos kelmasa,
+        # postda ochiq ravishda «bu tavsiya» deb yoziladi.
+        is_recommendation = bool(
+            selected_result is not None
+            and job.group_message_id
+            and not self._is_exact(identification, selected_result)
         )
+        notice: str | None = None
+        description = identification.description_uz
+        if is_recommendation and selected_result is not None:
+            display_title = display_site_title(selected_result.title)
+            notice = (
+                f"Diqqat: bu lavhadagi «{_safe_title(identification)}» emas, "
+                "bizning tavsiyamiz holos."
+            )
+            description = ""  # tavsif lavhadagi kinoniki, yuklangan kinoga mos emas
+        elif selected_result and not job.clip_file_id:
+            display_title = display_site_title(selected_result.title)
+        else:
+            display_title = _safe_title(identification)
         movie_code = movie_record.code if movie_record else None
         caption = build_channel_caption(
             title=display_title,
-            description_uz=identification.description_uz,
+            description_uz=description,
             movie_code=movie_code,
             bot_username=channel_bot,
+            notice=notice,
         )
         # Kod bo'lmasa "?start=None" havolali tugma yaratmaymiz.
         reply_markup = build_channel_keyboard(movie_code, channel_bot) if movie_code else None
