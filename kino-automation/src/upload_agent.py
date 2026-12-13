@@ -10,12 +10,14 @@ from src.userbot_client import BotScreen, PublicBotUploadError
 
 logger = logging.getLogger(__name__)
 
-_APOS_RE = re.compile(r"[ʻʼ‘’`´]")
+_APOS_RE = re.compile(r"[ʻʼ‘’`´′]")
 _EMPTY_RE = re.compile(r"^[\-—–‒−]+$")
 _SUGGESTED_CODE_RE = re.compile(r"(\d{3,6})\s*ni ishlatish", re.IGNORECASE)
-_EMPTY_CODE_RE = re.compile(r"bo['ʻʼ‘’`]?sh\s+kod\s*:\s*(\d{3,6})", re.IGNORECASE)
+_EMPTY_CODE_RE = re.compile(r"bo['ʻʼ‘’`´′]?sh\s+kod\s*:\s*(\d{3,6})", re.IGNORECASE)
 _KOD_RE = re.compile(r"\bkod\s*[:·.]?\s*(\d{3,6})", re.IGNORECASE)
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
 _TITLE_KEYS = {"title", "name", "nom", "nomi", "movie", "kino"}
+_APOS_CHARS = ("ʻ", "’", "ʼ", "‘", "`", "´", "′", "'")
 
 
 class BotSession(Protocol):
@@ -82,15 +84,80 @@ def _suggested_code(text: str) -> int | None:
     return int(match.group(1))
 
 
-async def _press(session: BotSession, *labels: str) -> str | None:
-    seen: set[str] = set()
-    for label in labels:
-        cleaned = label.strip()
-        if not cleaned or cleaned in seen:
+def _flat(text: str) -> str:
+    text = _EMOJI_RE.sub(" ", text or "")
+    text = _norm(text).replace("'", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _buttons_in(text: str) -> list[str]:
+    """as_text() ichidagi oxirgi 'inline tugmalar:' ro'yxati."""
+    match = None
+    for found in re.finditer(r"inline tugmalar\s*:\s*", text or "", flags=re.IGNORECASE):
+        match = found
+    if match is None:
+        return []
+    tail = text[match.end():]
+    tail = re.split(r"\[xabar", tail, maxsplit=1)[0]
+    bracketed = re.findall(r"\[([^\]\n]+)\]", tail)
+    if bracketed:
+        return [item.strip() for item in bracketed if item.strip()]
+    found: list[str] = []
+    for chunk in re.split(r"\s*(?:\||\n|•)\s*", tail):
+        chunk = chunk.strip(" \t-")
+        if chunk:
+            found.append(chunk)
+    return found
+
+
+def _expand_label(label: str) -> list[str]:
+    """Uzbek apostrofi (oʻ / o’ / o') bir xil emas. Hammasi sinab ko'riladi."""
+    out: list[str] = []
+
+    def add(value: str) -> None:
+        value = value.strip()
+        if value and value not in out:
+            out.append(value)
+
+    base = _APOS_RE.sub("'", label.strip())
+    bare = _EMOJI_RE.sub("", base).strip()
+    forms = [bare] if bare else []
+    if "'" in bare:
+        forms = [bare.replace("'", apo) for apo in _APOS_CHARS]
+        forms.append(bare.replace("'", ""))
+    pencils = ("✏️", "✏", "📝")
+    for form in forms:
+        add(form)
+    if bare and bare != base:
+        add(base)
+    for form in forms:
+        if not _EMOJI_RE.search(form):
+            for icon in pencils:
+                add(f"{icon} {form}")
+    return out
+
+
+async def _press(session: BotSession, screen_text: str, *labels: str) -> str | None:
+    wanted = [_flat(label) for label in labels if label.strip()]
+    exact: list[str] = []
+    for button in _buttons_in(screen_text):
+        flat = _flat(button)
+        if any(flat == item for item in wanted):
+            exact.append(button)
+    tried: set[str] = set()
+    for label in exact:
+        if label in tried:
             continue
-        seen.add(cleaned)
-        if await session.click(cleaned):
-            return cleaned
+        tried.add(label)
+        if await session.click(label):
+            return label
+    for label in labels:
+        for variant in _expand_label(label):
+            if variant in tried:
+                continue
+            tried.add(variant)
+            if await session.click(variant):
+                return variant
     return None
 
 
@@ -173,7 +240,7 @@ class PublicBotAgent:
                 await asyncio.sleep(1.2)
                 continue
             if action == "click":
-                pressed = await _press(session, *detail.split("|"))
+                pressed = await _press(session, screen.as_text(), *detail.split("|"))
                 history.append(f"{step}. click {detail!r}: {pressed or 'topilmadi'}")
                 if pressed is None:
                     raise await self._stuck(session, f"Tugma topilmadi: {detail}", history, bot_username)
