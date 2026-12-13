@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Literal
@@ -364,3 +366,44 @@ class GeminiVideoAnalyzer:
             "Agar ishonchli havola topolmasangiz, faqat `YO'Q` deb yozing. Havolani o'ylab topmang."
         )
         return await asyncio.to_thread(self._grounded_search_sync, prompt)
+
+    # ------------------------------------------------------------------
+    # Matnli JSON so'rov (public botni boshqarish agenti uchun)
+    # ------------------------------------------------------------------
+    def _plan_json_sync(self, prompt: str) -> dict:
+        last_error: Exception | None = None
+        for idx in self._key_order():
+            client = self._clients[idx]
+            for model_name in self._candidate_models()[:3]:
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.1,
+                        ),
+                    )
+                    text = (getattr(resp, "text", None) or "").strip()
+                    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
+                    data = json.loads(text)
+                    if isinstance(data, list) and data and isinstance(data[0], dict):
+                        data = data[0]
+                    if not isinstance(data, dict):
+                        raise ValueError("Gemini JSON obyekt qaytarmadi")
+                    return data
+                except genai_errors.APIError as exc:
+                    last_error = exc
+                    if getattr(exc, "code", None) == 429:
+                        self._block_until[idx] = time.monotonic() + QUOTA_COOLDOWN_SEC
+                        logger.warning("Gemini kalit #%d kvotasi tugadi (agent), keyingisiga o'tilmoqda...", idx + 1)
+                        break
+                    logger.warning("Gemini %s xatosi (agent): %s", model_name, str(exc)[:160])
+                except (ValueError, TimeoutError, ConnectionError, OSError) as exc:
+                    last_error = exc
+                    logger.warning("Gemini %s javobi yaroqsiz (agent): %s", model_name, str(exc)[:160])
+        raise RuntimeError(f"Gemini rejalashtira olmadi: {last_error}")
+
+    async def plan_json(self, prompt: str) -> dict:
+        """Matnli so'rovga Gemini'dan JSON obyekt oladi (kalitlar va modellar almashtirib sinaladi)."""
+        return await asyncio.to_thread(self._plan_json_sync, prompt)
