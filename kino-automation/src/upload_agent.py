@@ -11,12 +11,10 @@ from src.userbot_client import BotScreen, PublicBotUploadError
 logger = logging.getLogger(__name__)
 
 _APOS_RE = re.compile(r"[ʻʼ‘’`´′]")
-_EMPTY_RE = re.compile(r"^[\-—–‒−]+$")
 _SUGGESTED_CODE_RE = re.compile(r"(\d{3,6})\s*ni ishlatish", re.IGNORECASE)
 _EMPTY_CODE_RE = re.compile(r"bo['ʻʼ‘’`´′]?sh\s+kod\s*:\s*(\d{3,6})", re.IGNORECASE)
 _KOD_RE = re.compile(r"\bkod\s*[:·.]?\s*(\d{3,6})", re.IGNORECASE)
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
-_TITLE_KEYS = {"title", "name", "nom", "nomi", "movie", "kino"}
 _APOS_CHARS = ("ʻ", "’", "ʼ", "‘", "`", "´", "′", "'")
 
 
@@ -44,37 +42,6 @@ def _latest_text(screen: BotScreen) -> str:
         if raw:
             return raw
     return screen.as_text()
-
-
-def _title_from(facts: dict[str, Any]) -> str:
-    found: list[tuple[str, str]] = []
-
-    def walk(prefix: str, value: Any) -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                child = f"{prefix}.{key}" if prefix else str(key)
-                walk(child, item)
-            return
-        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-            return
-        text = str(value).strip()
-        if text and prefix:
-            found.append((prefix, text))
-
-    for key, value in facts.items():
-        walk(str(key), value)
-    for key, text in found:
-        if key.split(".")[-1].lower() in _TITLE_KEYS:
-            return text[:300]
-    return ""
-
-
-def _nom_empty(text: str) -> bool:
-    match = re.search(r"Nom\s*:\s*(.+)", text)
-    if not match:
-        return True
-    value = match.group(1).strip().splitlines()[0].strip()
-    return value == "" or bool(_EMPTY_RE.match(value))
 
 
 def _suggested_code(text: str) -> int | None:
@@ -181,14 +148,10 @@ class PublicBotAgent:
         if is_series or session.videos_total != 1:
             raise PublicBotUploadError(
                 "Bu yo'l faqat bitta kino uchun yozilgan: Boshqaruv → Kinolar → "
-                "Kino / Serial / Drama yuklash → Kino → Bitta kino → video → nom → Hammaga."
+                "Kino / Serial / Drama yuklash → Kino → Bitta kino → video → Hammaga."
             )
-        title = _title_from(facts)
-        if not title:
-            raise PublicBotUploadError("Kino nomi facts ichida yo'q (title/nom).")
 
         accepted = wanted_code
-        name_sent = False
         saved_click: str | None = None
         last_screen = ""
         same_screen = 0
@@ -207,10 +170,8 @@ class PublicBotAgent:
                 latest,
                 low,
                 session=session,
-                title=title,
                 wanted_code=wanted_code,
                 accepted=accepted,
-                name_sent=name_sent,
                 saved_click=saved_click,
             )
             limit = 12 if action == "wait" else 3
@@ -232,9 +193,7 @@ class PublicBotAgent:
                 continue
             if action == "send_text":
                 await session.send_text(detail)
-                if detail == title:
-                    name_sent = True
-                elif detail.isdigit():
+                if detail.isdigit():
                     accepted = int(detail)
                 history.append(f"{step}. matn {detail!r}")
                 await asyncio.sleep(1.2)
@@ -262,34 +221,22 @@ class PublicBotAgent:
         low: str,
         *,
         session: BotSession,
-        title: str,
         wanted_code: int | None,
         accepted: int | None,
-        name_sent: bool,
         saved_click: str | None,
     ) -> tuple[str, str]:
-        if saved_click and any(word in low for word in ("muvaffaqiyatli", "saqlandi", "qoshildi", "qo'shildi", "yuklandi")):
+        if saved_click:
             code = accepted or self._code_in(latest)
             if code:
                 return "done", str(code)
-        if saved_click and "saqlash:" not in low and "nomini yozing" not in low:
-            code = accepted or self._code_in(latest)
-            if code and "video qabul qilindi" not in low:
-                return "done", str(code)
-            if code:
-                return "wait", "saqlangach kod kutilmoqda"
+            return "wait", "kod kutilmoqda"
 
         if "videosini yuboring" in low or "video yuboring" in low:
             if session.videos_sent < session.videos_total:
                 return "send_video", ""
             return "wait", "video qabul qilinishi kutilmoqda"
 
-        if "nomini yozing" in low:
-            return "send_text", title
-
         if "video qabul qilindi" in low or "saqlash:" in low:
-            if _nom_empty(latest) and not name_sent:
-                return "click", "Nom qo'shish|✏️ Nom qo'shish|📝 Nom qo'shish"
             return "click", "Hammaga|🔒 Hammaga"
 
         if "kodini yozing" in low or "bo'sh kod" in low or "ni ishlatish" in low:
@@ -314,8 +261,6 @@ class PublicBotAgent:
         if "admin panel" in low or "kerakli bo'limni tanlang" in low:
             return "click", "Kinolar|🎬 Kinolar"
 
-        if saved_click:
-            return "wait", "yakuniy javob kutilmoqda"
         return "click", "Boshqaruv"
 
     @staticmethod
@@ -331,7 +276,7 @@ class PublicBotAgent:
             "kind": kind,
             "summary_uz": (
                 "Gemini o'chirilgan. Kino: Boshqaruv, Kinolar, Kino / Serial / Drama yuklash, "
-                "Kino, Bitta kino, bo'sh kod, video, Nom qo'shish, Hammaga."
+                "Kino, Bitta kino, bo'sh kod, video, Hammaga. Nom va tavsif qo'shilmaydi."
             ),
             "steps": [
                 {"screen": "asosiy", "action": "Boshqaruv"},
@@ -341,7 +286,7 @@ class PublicBotAgent:
                 {"screen": "kino turi", "action": "Bitta kino"},
                 {"screen": "bo'sh kod", "action": "taklif qilingan kodni ishlatish"},
                 {"screen": "video so'rovi", "action": "videoni yuborish"},
-                {"screen": "saqlash", "action": "Nom qo'shish, keyin Hammaga"},
+                {"screen": "saqlash", "action": "Hammaga"},
             ],
         }
 
