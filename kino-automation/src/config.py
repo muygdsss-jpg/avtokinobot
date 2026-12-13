@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     # Kanal postlaridagi link va kino yuklanadigan asosiy public bot (masalan: UzKinoMov1eBot)
     public_bot_username: str | None = None
     upload_to_public_bot: bool = True
+    # Public botga yuklash usuli: "agent" - Gemini bot menyusini o'zi boshqaradi (yangi menyularga moslashadi),
+    # "legacy" - eski qat'iy qadamlar. (.env: PUBLIC_UPLOAD_MODE=agent)
+    public_upload_mode: Literal["agent", "legacy"] = "agent"
+    upload_agent_max_steps: int = 18
     next_movie_code: int = 1032
 
     # Telegram Userbot (Telethon)
