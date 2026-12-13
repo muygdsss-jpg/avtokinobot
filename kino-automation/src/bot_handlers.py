@@ -63,6 +63,7 @@ ADMIN_COMMANDS = [
     BotCommand(command="deladmin", description="Adminni o'chirish"),
     BotCommand(command="admins", description="Adminlar ro'yxati"),
     BotCommand(command="stats", description="Statistika va kunlik limit"),
+    BotCommand(command="updateupload", description="Public botga yuklash usulini yangilash (o'rganish)"),
     BotCommand(command="cancel", description="Joriy amalni bekor qilish"),
 ]
 
@@ -324,7 +325,8 @@ def create_router(
                 "🛠 <b>Buyruqlar (<code>/</code> bossangiz ro'yxat chiqadi):</b>\n"
                 "• /connect | /accounts | /delaccount — akkaunt bog'lash\n"
                 "• /addadmin | /deladmin | /admins — adminlar\n"
-                "• /mode | /quality | /setcode | /search | /stats\n\n"
+                "• /mode | /quality | /setcode | /search | /stats\n"
+                "• /updateupload — public botga yuklash usulini qayta o'rganish\n\n"
                 f"🤖 Bot versiyasi: <b>v{__version__}</b>"
             )
             return
@@ -550,6 +552,33 @@ def create_router(
             f"🔢 Keyingi kod: <code>{next_code}</code>\n"
             f"🤖 Versiya: <b>v{__version__}</b>"
         )
+
+    @router.message(Command("updateupload"), F.chat.type == "private")
+    async def on_update_upload(message: Message) -> None:
+        if not await is_admin(message.from_user.id if message.from_user else None):
+            return
+        await message.answer(
+            "🔄 <b>Public botdagi yuklash usuli o'rganilmoqda...</b>\n"
+            "Userbot botga buyruqlar yuborib, javoblarini Gemini'ga ko'rsatadi (kino va serial uchun alohida). "
+            "Bu 1–4 daqiqa olishi mumkin. Hech narsa yuklanmaydi."
+        )
+        try:
+            learned = await pipeline.learn_public_upload()
+        except Exception as exc:
+            logger.exception("learn_public_upload failed")
+            await message.answer(f"❌ O'rganib bo'lmadi:\n<code>{html.escape(str(exc)[:1500])}</code>")
+            return
+        lines = ["✅ <b>Yuklash usuli yangilandi!</b>", ""]
+        titles = {"movie": "🎬 Kino", "series": "📺 Serial"}
+        for kind, playbook in learned.items():
+            steps = playbook.get("steps") or []
+            lines.append(f"<b>{titles.get(kind, kind)}</b> ({len(steps)} qadam)")
+            summary = str(playbook.get("summary_uz", "")).strip()
+            if summary:
+                lines.append(html.escape(summary[:500]))
+            lines.append("")
+        lines.append("Endi yuklashda shu usuldan foydalaniladi.")
+        await message.answer("\n".join(lines))
 
     @router.message(Command("search"), F.chat.type == "private")
     async def on_admin_search(message: Message) -> None:
