@@ -19,6 +19,7 @@ from src.config import Settings
 from src.db import Database, JobRecord, MovieRecord
 from src.gemini_analyzer import GeminiVideoAnalyzer, MovieIdentification
 from src.matching import display_site_title, is_exact_match, result_similarity
+from src.upload_agent import PublicBotAgent
 from src.userbot_client import PublicBotUploadError, UserbotPool, UserbotService
 from src.web_search import find_uzbek_movie_link
 
@@ -376,6 +377,11 @@ class MoviePipeline:
         self.bot = bot
         self.userbot = userbot
         self.gemini = gemini
+        self.upload_agent = PublicBotAgent(
+            gemini,
+            settings.db_path.parent / "upload_playbook.json",
+            max_steps=settings.upload_agent_max_steps,
+        )
         self.asilmedia = asilmedia
         self.work_mode = settings.work_mode
         self.preferred_quality = settings.preferred_quality
@@ -967,25 +973,85 @@ class MoviePipeline:
         )
         return identification, results
 
+    @staticmethod
+    def _upload_facts(identification: MovieIdentification, title: str) -> dict[str, Any]:
+        """Public bot so'raydigan ma'lumotlar (nom, yil, tavsif...) — agent shulardan foydalanadi."""
+        facts: dict[str, Any] = {
+            "title": title,
+            "year": identification.year,
+            "description_uz": identification.description_uz,
+            "genre_uz": identification.genre_uz,
+            "country_uz": identification.country_uz,
+            "director": identification.director,
+            "cast": identification.main_cast,
+        }
+        return {k: v for k, v in facts.items() if v not in (None, "", [])}
+
+    async def _agent_upload(
+        self,
+        *,
+        message_ids: list[int],
+        captions: list[str],
+        facts: dict[str, Any],
+        is_series: bool,
+        wanted_code: int | None,
+    ) -> int:
+        """Public botning menyusini Gemini agenti orqali boshqarib, kino/serialni yuklaydi. Kodni qaytaradi."""
+        bot_username = self.settings.public_bot_username or ""
+        async with self.userbot.public_bot_session(
+            bot_username=bot_username,
+            storage_chat_id=self.settings.storage_channel_id,
+            storage_message_ids=message_ids,
+            captions=captions,
+        ) as session:
+            return await self.upload_agent.upload(
+                session,
+                bot_username=bot_username,
+                facts=facts,
+                is_series=is_series,
+                wanted_code=wanted_code,
+            )
+
+    async def learn_public_upload(self) -> dict[str, dict[str, Any]]:
+        """/updateupload: public botdagi kino va serial yuklash usulini o'rganib, saqlaydi."""
+        bot_username = self.settings.public_bot_username
+        if not bot_username:
+            raise ValueError("PUBLIC_BOT_USERNAME sozlanmagan")
+        learned: dict[str, dict[str, Any]] = {}
+        for kind in ("movie", "series"):
+            async with self.userbot.public_bot_session(bot_username=bot_username) as session:
+                learned[kind] = await self.upload_agent.learn(session, kind=kind, bot_username=bot_username)
+        return learned
+
     async def _maybe_upload_to_public_bot(
         self,
         *,
         storage_message_id: int,
         movie_title: str,
         custom_code: int | None = None,
+        facts: dict[str, Any] | None = None,
     ) -> str | None:
         if not (self.settings.upload_to_public_bot and self.settings.public_bot_username):
             return str(custom_code) if custom_code is not None else None
         sequential_next = await self.db.get_next_sequential_code(self.settings.next_movie_code)
         start_code = custom_code if custom_code is not None else sequential_next
-        accepted_code = await self.userbot.upload_storage_movie_to_public_bot(
-            public_bot_username=self.settings.public_bot_username,
-            storage_chat_id=self.settings.storage_channel_id,
-            storage_message_id=storage_message_id,
-            start_code=start_code,
-            movie_title=movie_title,
-            movie_caption=f"🎬 {movie_title}",
-        )
+        if self.settings.public_upload_mode == "agent":
+            accepted_code = await self._agent_upload(
+                message_ids=[storage_message_id],
+                captions=[f"🎬 {movie_title}"],
+                facts=facts or {"title": movie_title},
+                is_series=False,
+                wanted_code=custom_code,
+            )
+        else:
+            accepted_code = await self.userbot.upload_storage_movie_to_public_bot(
+                public_bot_username=self.settings.public_bot_username,
+                storage_chat_id=self.settings.storage_channel_id,
+                storage_message_id=storage_message_id,
+                start_code=start_code,
+                movie_title=movie_title,
+                movie_caption=f"🎬 {movie_title}",
+            )
         if custom_code is None or accepted_code >= sequential_next:
             await self.db.set_next_sequential_code(accepted_code + 1)
         return str(accepted_code)
@@ -997,26 +1063,36 @@ class MoviePipeline:
         captions: list[str],
         title: str,
         custom_code: int | None = None,
+        facts: dict[str, Any] | None = None,
     ) -> str | None:
-        """Serialning barcha qismlarini public botga BITTA kod ostida («Ko'p kino yuklash» rejimi) yuklaydi."""
+        """Serialning barcha qismlarini public botga BITTA kod ostida yuklaydi."""
         if not (self.settings.upload_to_public_bot and self.settings.public_bot_username):
             return str(custom_code) if custom_code is not None else None
         sequential_next = await self.db.get_next_sequential_code(self.settings.next_movie_code)
         start_code = custom_code if custom_code is not None else sequential_next
         try:
-            accepted_code = await self.userbot.upload_storage_series_to_public_bot(
-                public_bot_username=self.settings.public_bot_username,
-                storage_chat_id=self.settings.storage_channel_id,
-                storage_message_ids=storage_message_ids,
-                captions=captions,
-                start_code=start_code,
-                series_title=title,
-            )
+            if self.settings.public_upload_mode == "agent":
+                accepted_code = await self._agent_upload(
+                    message_ids=storage_message_ids,
+                    captions=captions,
+                    facts={**(facts or {"title": title}), "episodes_count": len(storage_message_ids)},
+                    is_series=True,
+                    wanted_code=custom_code,
+                )
+            else:
+                accepted_code = await self.userbot.upload_storage_series_to_public_bot(
+                    public_bot_username=self.settings.public_bot_username,
+                    storage_chat_id=self.settings.storage_channel_id,
+                    storage_message_ids=storage_message_ids,
+                    captions=captions,
+                    start_code=start_code,
+                    series_title=title,
+                )
         except PublicBotUploadError as exc:
             logger.warning("Serialni public botga yuklab bo'lmadi: %s", exc)
             await self._notify_admins(
                 f"⚠️ <b>{html.escape(title)}</b> qismlari saqlandi, lekin @{html.escape(self.settings.public_bot_username)} "
-                f"ga bitta kod bilan yuklab bo'lmadi:\n<code>{html.escape(str(exc)[:400])}</code>\n"
+                f"ga bitta kod bilan yuklab bo'lmadi:\n<code>{html.escape(str(exc)[:1800])}</code>\n"
                 "Serial faqat shu botda ishlaydi."
             )
             return None
@@ -1103,6 +1179,7 @@ class MoviePipeline:
                         ],
                         title=movie_title,
                         custom_code=custom_code,
+                        facts=self._upload_facts(identification, movie_title),
                     )
 
                     movie_record = await self.db.save_movie(
@@ -1140,6 +1217,7 @@ class MoviePipeline:
                         storage_message_id=storage_msg_id,
                         movie_title=movie_title,
                         custom_code=custom_code,
+                        facts=self._upload_facts(identification, movie_title),
                     )
 
                     movie_record = await self.db.save_movie(
@@ -1314,6 +1392,7 @@ class MoviePipeline:
                 for season_n, ep_n, _ in saved_episodes
             ],
             title=movie_title,
+            facts=self._upload_facts(identification, movie_title),
         )
         movie_record = await self.db.save_movie(
             title=movie_title,
