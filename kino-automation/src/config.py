@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     temp_dir: Path = Path("temp_media")
     db_path: Path = Path("data/kino_bot.db")
 
+# ── Kino tavsiya tizimi ──────────────────────────────────────────
+    recommend_enabled: bool = True
+    recommend_max_questions: int = 8
+    recommend_daily_limit: int = 5
+    recommend_results: int = 3
+    recommend_ai_questions: bool = True
+
     @field_validator("admin_ids", mode="before")
     @classmethod
     def parse_admin_ids(cls, value: object) -> list[int]:
@@ -112,9 +119,3 @@ class Settings(BaseSettings):
     def ensure_dirs(self) -> None:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-# ── Kino tavsiya tizimi ──────────────────────────────────────────
-    recommend_enabled: bool = True
-    recommend_max_questions: int = 8
-    recommend_daily_limit: int = 5
-    recommend_results: int = 3
-    recommend_ai_questions: bool = True
