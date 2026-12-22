@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,7 @@ class RecommenderStore:
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_done = False
+        self._init_lock = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30)
@@ -69,14 +71,17 @@ class RecommenderStore:
     async def _ensure_schema(self) -> None:
         if self._init_done:
             return
+        async with self._init_lock:
+            if self._init_done:
+                return
 
-        def _run() -> None:
-            with self._connect() as conn:
-                conn.executescript(_SCHEMA)
-                conn.commit()
+            def _run() -> None:
+                with closing(self._connect()) as conn:
+                    conn.executescript(_SCHEMA)
+                    conn.commit()
 
-        await asyncio.to_thread(_run)
-        self._init_done = True
+            await asyncio.to_thread(_run)
+            self._init_done = True
 
     # ── movie_meta ─────────────────────────────────────────────────
     async def save_meta(
@@ -97,7 +102,7 @@ class RecommenderStore:
         code = str(code)
 
         def _run() -> None:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT genres, country, director, cast_text, description, "
                     "runtime_min, year, tags FROM movie_meta WHERE code = ?",
@@ -109,7 +114,9 @@ class RecommenderStore:
                     director_v = director if director else (row["director"] or "")
                     cast_v = cast_text if cast_text else (row["cast_text"] or "")
                     desc_v = description if description else (row["description"] or "")
-                    runtime_v = runtime_min if runtime_min is not None else row["runtime_min"]
+                    runtime_v = (
+                        runtime_min if runtime_min is not None else row["runtime_min"]
+                    )
                     year_v = year if year is not None else row["year"]
                     tags_v = tags if tags else (row["tags"] or "")
                 else:
@@ -149,8 +156,10 @@ class RecommenderStore:
                 )
                 conn.commit()
 
-        await asyncio
-async def load_catalog(
+        await asyncio.to_thread(_run)
+
+    # ── Katalog ────────────────────────────────────────────────────
+    async def load_catalog(
         self,
         *,
         only_missing_meta: bool = False,
@@ -160,11 +169,11 @@ async def load_catalog(
         await self._ensure_schema()
 
         def _run() -> list[dict[str, Any]]:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 try:
                     cols_info = conn.execute("PRAGMA table_info(movies)").fetchall()
                 except Exception as exc:
-                    logger.warning("movies jadvali o'qilmadi: %s", exp)
+                    logger.warning("movies jadvali o'qilmadi: %s", exc)
                     return []
 
                 cols = [r[1] for r in cols_info]
@@ -172,8 +181,10 @@ async def load_catalog(
                     logger.warning("movies jadvalida code ustuni yo'q: %s", cols)
                     return []
 
-                title_col = "title" if "title" in cols else (
-                    "name" if "name" in cols else None
+                title_col = (
+                    "title"
+                    if "title" in cols
+                    else ("name" if "name" in cols else None)
                 )
                 year_col = "year" if "year" in cols else None
 
@@ -207,8 +218,8 @@ async def load_catalog(
                 sql += " ORDER BY m.code DESC LIMIT ?"
                 try:
                     rows = conn.execute(sql, (int(limit),)).fetchall()
-                except Exception as exp:
-                    logger.exception("load_catalog SQL xato: %s", exp)
+                except Exception as exc:
+                    logger.exception("load_catalog SQL xato: %s", exc)
                     return []
 
                 out: list[dict[str, Any]] = []
@@ -220,13 +231,14 @@ async def load_catalog(
                 return out
 
         return await asyncio.to_thread(_run)
+
     # ── Kunlik limit ───────────────────────────────────────────────
     async def get_daily_usage(self, user_id: int) -> int:
         await self._ensure_schema()
         day = date.today().isoformat()
 
         def _run() -> int:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT count FROM rec_usage WHERE user_id = ? AND day = ?",
                     (user_id, day),
@@ -240,7 +252,7 @@ async def load_catalog(
         day = date.today().isoformat()
 
         def _run() -> int:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 conn.execute(
                     """
                     INSERT INTO rec_usage (user_id, day, count) VALUES (?, ?, 1)
@@ -274,7 +286,7 @@ async def load_catalog(
         now = datetime.now(timezone.utc).isoformat()
 
         def _run() -> None:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 conn.execute(
                     """
                     INSERT INTO rec_sessions (user_id, data_json, updated_at)
@@ -293,7 +305,7 @@ async def load_catalog(
         await self._ensure_schema()
 
         def _run() -> dict[str, Any] | None:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT data_json FROM rec_sessions WHERE user_id = ?",
                     (user_id,),
@@ -311,8 +323,10 @@ async def load_catalog(
         await self._ensure_schema()
 
         def _run() -> None:
-            with self._connect() as conn:
-                conn.execute("DELETE FROM rec_sessions WHERE user_id = ?", (user_id,))
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    "DELETE FROM rec_sessions WHERE user_id = ?", (user_id,)
+                )
                 conn.commit()
 
         await asyncio.to_thread(_run)
@@ -333,7 +347,7 @@ async def load_catalog(
             profile_s = str(profile_json)
 
         def _run() -> int:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 cur = conn.execute(
                     """
                     INSERT INTO movie_requests (user_id, profile_json, note, status, created_at)
@@ -358,7 +372,7 @@ async def load_catalog(
         await self._ensure_schema()
 
         def _run() -> list[dict[str, Any]]:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 rows = conn.execute(
                     """
                     SELECT id, user_id, profile_json, note, status, created_at
