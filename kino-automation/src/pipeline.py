@@ -385,7 +385,7 @@ class MoviePipeline:
         self.asilmedia = asilmedia
         self.work_mode = settings.work_mode
         self.preferred_quality = settings.preferred_quality
-
+        self.rec_store = RecommenderStore(settings.db_path)
     @property
     def channel_bot_username(self) -> str:
         return self.settings.public_bot_username or self.settings.bot_username
