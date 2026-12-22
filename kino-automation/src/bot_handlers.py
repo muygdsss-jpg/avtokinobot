@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from src.recommender import RecommenderService
+from src.recommender import Profile, RecommenderService
 from src.recommender_store import RecommenderStore
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 USER_COMMANDS = [
     BotCommand(command="start", description="Botni ishga tushirish va qo'llanma"),
+    BotCommand(command="tavsiya", description="Didga mos kino tavsiya"),
 ]
 
 ADMIN_COMMANDS = [
@@ -73,8 +74,6 @@ ADMIN_COMMANDS = [
 
 @dataclass
 class ConnectFlowState:
-    """Tracks multi-step Telegram Userbot login inside bot chat."""
-
     step: str  # "phone" | "code" | "password"
     phone: str = ""
     phone_code_hash: str = ""
@@ -82,7 +81,6 @@ class ConnectFlowState:
 
 
 async def sync_bot_commands(bot: Bot, settings: Settings, db: Database) -> None:
-    """Register Telegram '/' command autocomplete hints for users and admins."""
     try:
         await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
     except Exception as exc:
@@ -96,7 +94,6 @@ async def sync_bot_commands(bot: Bot, settings: Settings, db: Database) -> None:
 
 
 def _extract_video_meta(message: Message) -> tuple[str, str, int | None] | None:
-    """Return (file_id, file_unique_id, file_size) if message contains a video/animation clip."""
     if message.video:
         return message.video.file_id, message.video.file_unique_id, message.video.file_size
     if message.animation:
@@ -184,17 +181,100 @@ def create_router(
     pipeline: MoviePipeline,
 ) -> Router:
     router = Router()
-    pending_admin_input: dict[int, tuple[str, int]] = {}  # user_id -> (mode, job_id)
+    pending_admin_input: dict[int, tuple[str, int]] = {}
     pending_connect: dict[int, ConnectFlowState] = {}
     background_tasks: set[asyncio.Task[None]] = set()
+
+    rec_store = RecommenderStore(settings.db_path)
+
+    async def _notify_admins(text: str, _rows: list) -> None:
+        for admin_id in await db.get_all_admin_ids(settings.admin_ids):
+            try:
+                await pipeline.bot.send_message(admin_id, text)
+            except Exception:
+                pass
+
+    rec_service = RecommenderService(
+        settings=settings,
+        pipeline=pipeline,
+        store=rec_store,
+        notify_admins=_notify_admins,
+    )
+
+    # user_id -> session holati (xotira + DB)
+    # {q_index, selected: set, profile: dict, questions: list, message_id}
+    rec_state: dict[int, dict] = {}
 
     async def is_admin(user_id: int | None) -> bool:
         if user_id is None:
             return False
         return user_id in await db.get_all_admin_ids(settings.admin_ids)
 
+    async def _start_recommend_flow(message: Message, user_id: int) -> None:
+        ok, err, session = await rec_service.start_session(user_id)
+        if not ok:
+            await message.answer(err)
+            return
+        questions = await rec_service.get_questions_for_session(session or {})
+        state = {
+            "q_index": 0,
+            "selected": set(),
+            "profile": Profile().to_dict(),
+            "questions": questions,
+        }
+        rec_state[user_id] = state
+        q = questions[0]
+        total = len(questions)
+        text = rec_service.format_question_text(q, q_index=0, total=total)
+        kb = rec_service.build_question_keyboard(q, set(), q_index=0, total=total)
+        await message.answer(text, reply_markup=kb)
+
+    async def _show_question(callback: CallbackQuery, user_id: int) -> None:
+        state = rec_state.get(user_id)
+        if not state or not callback.message:
+            await callback.answer("Sessiya tugagan. /tavsiya bosing.", show_alert=True)
+            return
+        questions = state["questions"]
+        qi = state["q_index"]
+        if qi >= len(questions):
+            await _finish_recommend(callback, user_id)
+            return
+        q = questions[qi]
+        selected = state.get("selected") or set()
+        total = len(questions)
+        text = rec_service.format_question_text(q, q_index=qi, total=total)
+        kb = rec_service.build_question_keyboard(q, selected, q_index=qi, total=total)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb)
+
+    async def _finish_recommend(callback: CallbackQuery, user_id: int) -> None:
+        state = rec_state.pop(user_id, None)
+        if not state:
+            await callback.answer("Sessiya yo‘q", show_alert=True)
+            return
+        profile = Profile.from_dict(state.get("profile"))
+        await callback.answer("Qidirilmoqda...")
+        items = await rec_service.rank_catalog(profile)
+        bot_username = pipeline.channel_bot_username
+        text, kb = rec_service.format_results(items, bot_username)
+        # so‘rov uchun profilni vaqtincha saqlab qo‘yamiz
+        if not items:
+            rec_state[user_id] = {
+                "q_index": -1,
+                "selected": set(),
+                "profile": profile.to_dict(),
+                "questions": [],
+                "awaiting_request": True,
+            }
+        if callback.message:
+            try:
+                await callback.message.edit_text(text, reply_markup=kb)
+            except Exception:
+                await callback.message.answer(text, reply_markup=kb)
+
     async def _reply_publish_error(target: Message, job_id: int, exc: Exception) -> None:
-        """Xatolikni adminga ko'rsatadi; tugmalarni qaytaradi, kerak bo'lsa o'zbekcha havola yuboradi."""
         extra = ""
         if is_rate_limit_error(exc):
             extra = (
@@ -283,7 +363,7 @@ def create_router(
             status_msg = await message.reply("🔍 <b>Ushbu videoning kinosi qidirilmoqda...</b>")
             status_msg_id = status_msg.message_id
         except Exception as exc:
-            logger.warning("Failed sending group acknowledgment reply: %s", exc)
+            logger.warning("Failed sending group acknowledgment reply: %s", exp)
 
         logger.info("Queued job #%s from discussion group msg %s", job.id, message.message_id)
         task = asyncio.create_task(
@@ -325,38 +405,169 @@ def create_router(
                 "3️⃣ <b>Seriallar:</b> Tasdiqlash kartochkasida <b>«📺 Barcha qismlarni yuklash»</b> yoki <b>«⚙️ Fasl / Qism / Sifat»</b> tugmasini bosing.\n"
                 f"4️⃣ <b>Asilmedia limiti:</b> Har bir Telegram akkaunt kuniga 12 ta kino/serial oladi. Ulangan akkauntlar: <b>{pool_count} ta</b> (bugun: <b>{daily_used}</b>). Yangi akkaunt bog'lash: /connect\n"
                 f"5️⃣ <b>Navbatdagi kod:</b> <code>{next_code}</code>\n\n"
-                "🛠 <b>Buyruqlar (<code>/</code> bossangiz ro'yxat chiqadi):</b>\n"
-                "• /connect | /accounts | /delaccount — akkaunt bog'lash\n"
+                "🛠 <b>Buyruqlar:</b>\n"
+                "• /connect | /accounts | /delaccount — akkaunt\n"
                 "• /addadmin | /deladmin | /admins — adminlar\n"
                 "• /mode | /quality | /setcode | /search | /stats\n"
-                "• /enrich — bo'sh meta ma'lumotlarni Gemini bilan to'ldirish\n"
-                "• /updateupload — public botga yuklash usulini qayta o'rganish\n\n"
+                "• /enrich — meta to'ldirish\n"
+                "• /updateupload — yuklash usulini o'rganish\n\n"
                 f"🤖 Bot versiyasi: <b>v{__version__}</b>"
             )
             return
 
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="🎯 Kino tavsiya")]],
+            resize_keyboard=True,
+        )
         await message.answer(
             "👋 <b>Assalomu alaykum! Kino botga xush kelibsiz.</b>\n\n"
             "📖 <b>Botdan foydalanish qo'llanmasi:</b>\n"
             "1️⃣ Kanaldagi kino yoki serial postlari ostidagi <b>«🎬 Tomosha qilish»</b> tugmasini bosing.\n"
             "2️⃣ Yoki shu yerga kino <b>kodini</b> (masalan: <code>1032</code>) yozib yuboring.\n"
             "3️⃣ Yoki kino <b>nomini</b> yozib bazadan qidiring.\n"
-            "4️⃣ Serial bo'lsa, chiqqan tugmalar orqali kerakli <b>fasl va qismni</b> tanlang.\n\n"
-            f"🤖 Bot versiyasi: <b>v{__version__}</b>"
+            "4️⃣ Serial bo'lsa, chiqqan tugmalar orqali kerakli <b>fasl va qismni</b> tanlang.\n"
+            "5️⃣ <b>🎯 Kino tavsiya</b> — didingizga mos film tanlab beramiz.\n\n"
+            f"🤖 Bot versiyasi: <b>v{__version__}</b>",
+            reply_markup=kb,
         )
+
+    @router.message(Command("tavsiya"), F.chat.type == "private")
+    async def on_tavsiya(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else None
+        if user_id is None:
+            return
+        await _start_recommend_flow(message, user_id)
 
     @router.message(Command("cancel"), F.chat.type == "private")
     async def on_cancel(message: Message) -> None:
         user_id = message.from_user.id if message.from_user else None
         if user_id is None:
             return
-        had_state = (user_id in pending_connect) or (user_id in pending_admin_input)
+        had_state = (
+            (user_id in pending_connect)
+            or (user_id in pending_admin_input)
+            or (user_id in rec_state)
+        )
         await _cleanup_connect(user_id)
         pending_admin_input.pop(user_id, None)
+        rec_state.pop(user_id, None)
         if had_state:
             await message.answer("❌ Amal bekor qilindi.", reply_markup=ReplyKeyboardRemove())
         else:
             await message.answer("ℹ️ Bekor qilinadigan faol jarayon yo'q.", reply_markup=ReplyKeyboardRemove())
+
+    # ── Tavsiya callback’lari ──────────────────────────────────────
+    @router.callback_query(F.data.startswith("rec:"))
+    async def on_rec_callback(callback: CallbackQuery) -> None:
+        user_id = callback.from_user.id if callback.from_user else None
+        if user_id is None:
+            await callback.answer()
+            return
+        data = callback.data or ""
+        parts = data.split(":")
+
+        if data == "rec:cancel":
+            rec_state.pop(user_id, None)
+            await callback.answer("Bekor qilindi")
+            if callback.message:
+                try:
+                    await callback.message.edit_text("❌ Tavsiya bekor qilindi.")
+                except Exception:
+                    pass
+            return
+
+        if data == "rec:restart":
+            await callback.answer()
+            if callback.message:
+                await _start_recommend_flow(callback.message, user_id)
+            return
+
+        if data == "rec:finish":
+            await _finish_recommend(callback, user_id)
+            return
+
+        if data == "rec:request":
+            state = rec_state.get(user_id)
+            profile = Profile.from_dict((state or {}).get("profile"))
+            try:
+                req_id = await rec_service.create_admin_request(user_id, profile)
+                await callback.answer("So‘rov yuborildi")
+                if callback.message:
+                    await callback.message.edit_text(
+                        f"✅ So‘rovingiz qabul qilindi (№{req_id}).\n"
+                        "Kino yuklangach xabar beramiz."
+                    )
+                rec_state.pop(user_id, None)
+            except Exception as exc:
+                logger.exception("rec request failed")
+                await callback.answer("Xato", show_alert=True)
+                if callback.message:
+                    await callback.message.answer(
+                        f"⚠️ So‘rov yuborilmadi: <code>{html.escape(str(exc)[:150])}</code>"
+                    )
+            return
+
+        if len(parts) >= 3 and parts[1] == "next":
+            state = rec_state.get(user_id)
+            if not state:
+                await callback.answer("Sessiya tugagan", show_alert=True)
+                return
+            qi = int(parts[2])
+            questions = state["questions"]
+            if qi != state["q_index"] or qi >= len(questions):
+                await callback.answer()
+                return
+            q = questions[qi]
+            selected = list(state.get("selected") or [])
+            if not selected and q.get("multi"):
+                await callback.answer("Kamida bittasini tanlang", show_alert=True)
+                return
+            profile = Profile.from_dict(state.get("profile"))
+            profile = rec_service.apply_answer(profile, q, selected)
+            state["profile"] = profile.to_dict()
+            state["q_index"] = qi + 1
+            state["selected"] = set()
+            await callback.answer()
+            await _show_question(callback, user_id)
+            return
+
+        if len(parts) >= 4 and parts[1] == "ans":
+            state = rec_state.get(user_id)
+            if not state:
+                await callback.answer("Sessiya tugagan. /tavsiya", show_alert=True)
+                return
+            qi = int(parts[2])
+            oid = parts[3]
+            if qi != state["q_index"]:
+                await callback.answer()
+                return
+            questions = state["questions"]
+            if qi >= len(questions):
+                await callback.answer()
+                return
+            q = questions[qi]
+            selected: set = state.setdefault("selected", set())
+            if q.get("multi"):
+                if oid in selected:
+                    selected.discard(oid)
+                else:
+                    selected.add(oid)
+                state["selected"] = selected
+                await callback.answer()
+                await _show_question(callback, user_id)
+            else:
+                selected = {oid}
+                state["selected"] = selected
+                profile = Profile.from_dict(state.get("profile"))
+                profile = rec_service.apply_answer(profile, q, [oid])
+                state["profile"] = profile.to_dict()
+                state["q_index"] = qi + 1
+                state["selected"] = set()
+                await callback.answer()
+                await _show_question(callback, user_id)
+            return
+
+        await callback.answer()
 
     @router.message(Command("connect"), F.chat.type == "private")
     async def on_connect(message: Message) -> None:
@@ -562,11 +773,10 @@ def create_router(
         if not await is_admin(message.from_user.id if message.from_user else None):
             return
         status = await message.answer("🔄 Metadata to‘ldirish boshlandi (har partiya 10 ta)...")
-        store = RecommenderStore(settings.db_path)
         rec = RecommenderService(
             settings=settings,
             pipeline=pipeline,
-            store=store,
+            store=rec_store,
             notify_admins=lambda _t, _r: asyncio.sleep(0),
         )
 
@@ -828,9 +1038,9 @@ def create_router(
                     f"🔢 <b>#{job_id}</b> ni qaysi kodga yuklaymiz?\n\n"
                     f"Navbatdagi tartib kodi: <code>{next_code}</code>\n"
                     "Kodni yozib yuboring:\n"
-                    "• <code>1035</code> — @UzKinoMov1eBot ga 1035-kodga yuklab, kanalga post qiladi\n"
-                    "• <code>1035 kanalsiz</code> — faqat botga yuklaydi (kanalga joylamaydi)\n"
-                    "• <code>1035 1080p</code> — 1035-kodga 1080p sifatda yuklaydi"
+                    "• <code>1035</code> — botga yuklab, kanalga post\n"
+                    "• <code>1035 kanalsiz</code> — faqat botga\n"
+                    "• <code>1035 1080p</code> — 1080p sifatda"
                 )
             return
 
@@ -872,7 +1082,7 @@ def create_router(
                 chat_id = callback.message.chat.id if callback.message else user_id
                 if callback.message:
                     await callback.message.reply(
-                        "📺 Serialning mavjud barcha qismlari yuklanmoqda (ulangan akkauntlar limiti doirasida). Kuting..."
+                        "📺 Serialning mavjud barcha qismlari yuklanmoqda. Kuting..."
                     )
                 movie, ep_count, stop_reason = await pipeline.publish_all_series_from_job(
                     job_id,
@@ -927,7 +1137,7 @@ def create_router(
             await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
             logger.exception("Admin action %s failed for job #%s", action, job_id)
             if callback.message:
-                await _reply_publish_error(callback.message, job_id, exc)
+                await _reply_publish_error(callback.message, job_id, exp)
 
     @router.callback_query(F.data.startswith("movie:"))
     async def on_movie_pick(callback: CallbackQuery) -> None:
@@ -947,6 +1157,13 @@ def create_router(
             return
 
         user_id = message.from_user.id if message.from_user else None
+
+        # Kino tavsiya tugmasi
+        if text == "🎯 Kino tavsiya":
+            if user_id is None:
+                return
+            await _start_recommend_flow(message, user_id)
+            return
 
         # Multi-step /connect login flow
         if user_id is not None and user_id in pending_connect:
@@ -996,7 +1213,7 @@ def create_router(
                     except Exception:
                         pass
                     await _finalize_connect(message, user_id, state)
-                except Exception as exc:
+                except Exception as exp:
                     await message.answer(
                         f"❌ Parol noto'g'ri yoki xato: <code>{html.escape(str(exc))}</code>\nQaytadan kiriting yoki /cancel bosing."
                     )
@@ -1027,7 +1244,7 @@ def create_router(
                     )
                     keyboard = build_admin_review_keyboard(job_id, results)
                     await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
-                except Exception as exc:
+                except Exception as exp:
                     await message.answer(f"❌ Qayta qidirishda xatolik: <code>{html.escape(str(exc))}</code>")
                 return
 
@@ -1077,9 +1294,9 @@ def create_router(
                             f"🎬 {html.escape(movie.title)}\n"
                             f"🔢 Kod: <code>{movie.code}</code>"
                         )
-                except Exception as exc:
+                except Exception as exp:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await _reply_publish_error(message, job_id, exc)
+                    await _reply_publish_error(message, job_id, exp)
                 return
 
             if mode == "options":
@@ -1108,9 +1325,9 @@ def create_router(
                             f"🎬 {html.escape(movie.title)}\n"
                             f"🔢 Kod: <code>{movie.code}</code>"
                         )
-                except Exception as exc:
+                except Exception as exp:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await _reply_publish_error(message, job_id, exc)
+                    await _reply_publish_error(message, job_id, exp)
                 return
 
         if text.isdigit():
