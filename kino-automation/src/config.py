@@ -112,3 +112,9 @@ class Settings(BaseSettings):
     def ensure_dirs(self) -> None:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+# ── Kino tavsiya tizimi ──────────────────────────────────────────
+    recommend_enabled: bool = True
+    recommend_max_questions: int = 8
+    recommend_daily_limit: int = 5
+    recommend_results: int = 3
+    recommend_ai_questions: bool = True
