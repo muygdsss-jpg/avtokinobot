@@ -149,7 +149,7 @@ class RecommenderStore:
                 )
                 conn.commit()
 
-        await asyncio.
+        await asyncio
 async def load_catalog(
         self,
         *,
