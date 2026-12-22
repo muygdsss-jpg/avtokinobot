@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from src.recommender import RecommenderService
+from src.recommender_store import RecommenderStore
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -63,6 +65,7 @@ ADMIN_COMMANDS = [
     BotCommand(command="deladmin", description="Adminni o'chirish"),
     BotCommand(command="admins", description="Adminlar ro'yxati"),
     BotCommand(command="stats", description="Statistika va kunlik limit"),
+    BotCommand(command="enrich", description="Bo'sh kino meta ma'lumotlarini Gemini bilan to'ldirish"),
     BotCommand(command="updateupload", description="Public botga yuklash usulini yangilash (o'rganish)"),
     BotCommand(command="cancel", description="Joriy amalni bekor qilish"),
 ]
@@ -326,6 +329,7 @@ def create_router(
                 "• /connect | /accounts | /delaccount — akkaunt bog'lash\n"
                 "• /addadmin | /deladmin | /admins — adminlar\n"
                 "• /mode | /quality | /setcode | /search | /stats\n"
+                "• /enrich — bo'sh meta ma'lumotlarni Gemini bilan to'ldirish\n"
                 "• /updateupload — public botga yuklash usulini qayta o'rganish\n\n"
                 f"🤖 Bot versiyasi: <b>v{__version__}</b>"
             )
@@ -547,11 +551,41 @@ def create_router(
             f"🎬 Bazadagi kinolar: <b>{stats['movies']}</b>\n"
             f"📥 Jami lavhalar: <b>{stats['jobs_total']}</b>\n"
             f"✅ Kanalga joylanganlar: <b>{stats['jobs_published']}</b>\n"
-            f"👥 Ulangan akkauntlar: <b>{pool_count} ta</b> (~{pool_count * 12}/kun)\n"
+            f"👥 Ulangan akkauntlar: <b>{pool_count} ta</b> (\~{pool_count * 12}/kun)\n"
             f"📅 Bugun jami olingan: <b>{daily_used}</b>\n"
             f"🔢 Keyingi kod: <code>{next_code}</code>\n"
             f"🤖 Versiya: <b>v{__version__}</b>"
         )
+
+    @router.message(Command("enrich"), F.chat.type == "private")
+    async def on_enrich(message: Message) -> None:
+        if not await is_admin(message.from_user.id if message.from_user else None):
+            return
+        status = await message.answer("🔄 Metadata to‘ldirish boshlandi (har partiya 10 ta)...")
+        store = RecommenderStore(settings.db_path)
+        rec = RecommenderService(
+            settings=settings,
+            pipeline=pipeline,
+            store=store,
+            notify_admins=lambda _t, _r: asyncio.sleep(0),
+        )
+
+        async def progress(done: int, remaining: int) -> None:
+            try:
+                await status.edit_text(
+                    f"🔄 To‘ldirildi: <b>{done}</b> · Qoldi: <b>{remaining}</b>"
+                )
+            except Exception:
+                pass
+
+        try:
+            done, remaining = await rec.enrich(batches=5, batch_size=10, progress=progress)
+            await status.edit_text(
+                f"✅ Tugadi. Yangilandi: <b>{done}</b> · Hali bo‘sh: <b>{remaining}</b>"
+            )
+        except Exception as exc:
+            logger.exception("enrich xato")
+            await status.edit_text(f"⚠️ Xato: <code>{html.escape(str(exc)[:200])}</code>")
 
     @router.message(Command("updateupload"), F.chat.type == "private")
     async def on_update_upload(message: Message) -> None:
