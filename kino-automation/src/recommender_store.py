@@ -149,9 +149,8 @@ class RecommenderStore:
                 )
                 conn.commit()
 
-        await asyncio.to_thread(_run)
-
-    async def load_catalog(
+        await asyncio.
+async def load_catalog(
         self,
         *,
         only_missing_meta: bool = False,
@@ -162,29 +161,36 @@ class RecommenderStore:
 
         def _run() -> list[dict[str, Any]]:
             with self._connect() as conn:
-                # movies jadvali asosiy db da
-                cols = [
-                    r[1]
-                    for r in conn.execute("PRAGMA table_info(movies)").fetchall()
-                ]
-                if not cols:
+                try:
+                    cols_info = conn.execute("PRAGMA table_info(movies)").fetchall()
+                except Exception as exc:
+                    logger.warning("movies jadvali o'qilmadi: %s", exp)
                     return []
 
-                title_col = "title" if "title" in cols else cols[1]
+                cols = [r[1] for r in cols_info]
+                if not cols or "code" not in cols:
+                    logger.warning("movies jadvalida code ustuni yo'q: %s", cols)
+                    return []
+
+                title_col = "title" if "title" in cols else (
+                    "name" if "name" in cols else None
+                )
                 year_col = "year" if "year" in cols else None
 
-                select_year = f"m.{year_col}" if year_col else "NULL"
+                title_expr = f"m.{title_col}" if title_col else "CAST(m.code AS TEXT)"
+                year_expr = f"m.{year_col}" if year_col else "NULL"
+
                 sql = f"""
-                    SELECT m.code AS code,
-                           m.{title_col} AS title,
-                           {select_year} AS year,
+                    SELECT CAST(m.code AS TEXT) AS code,
+                           {title_expr} AS title,
+                           {year_expr} AS year,
                            COALESCE(mm.genres, '') AS genres,
                            COALESCE(mm.country, '') AS country,
                            COALESCE(mm.director, '') AS director,
                            COALESCE(mm.cast_text, '') AS cast_text,
                            COALESCE(mm.description, '') AS description,
                            mm.runtime_min AS runtime_min,
-                           COALESCE(mm.year, {select_year}) AS meta_year,
+                           COALESCE(mm.year, {year_expr}) AS meta_year,
                            COALESCE(mm.tags, '') AS tags
                     FROM movies m
                     LEFT JOIN movie_meta mm ON mm.code = CAST(m.code AS TEXT)
@@ -198,8 +204,13 @@ class RecommenderStore:
                             AND COALESCE(mm.tags, '') NOT LIKE '%enrich_tried%'
                            )
                     """
-                sql += f" ORDER BY m.code DESC LIMIT {int(limit)}"
-                rows = conn.execute(sql).fetchall()
+                sql += " ORDER BY m.code DESC LIMIT ?"
+                try:
+                    rows = conn.execute(sql, (int(limit),)).fetchall()
+                except Exception as exp:
+                    logger.exception("load_catalog SQL xato: %s", exp)
+                    return []
+
                 out: list[dict[str, Any]] = []
                 for r in rows:
                     d = dict(r)
@@ -209,7 +220,6 @@ class RecommenderStore:
                 return out
 
         return await asyncio.to_thread(_run)
-
     # ── Kunlik limit ───────────────────────────────────────────────
     async def get_daily_usage(self, user_id: int) -> int:
         await self._ensure_schema()
