@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from src.recommender_store import RecommenderStore
 import asyncio
 import html
@@ -386,6 +387,7 @@ class MoviePipeline:
         self.work_mode = settings.work_mode
         self.preferred_quality = settings.preferred_quality
         self.rec_store = RecommenderStore(settings.db_path)
+
     @property
     def channel_bot_username(self) -> str:
         return self.settings.public_bot_username or self.settings.bot_username
@@ -428,6 +430,23 @@ class MoviePipeline:
             item.title,
             item.year,
         )
+
+    async def _save_movie_meta(self, code: str, identification: MovieIdentification) -> None:
+        """Publish paytida Gemini identifikatsiyasidan metadata saqlaydi."""
+        if not code:
+            return
+        try:
+            await self.rec_store.save_meta(
+                code,
+                genres=(identification.genre_uz or "").strip(),
+                country=(identification.country_uz or "").strip(),
+                director=(identification.director or "").strip(),
+                cast_text=", ".join(c for c in (identification.main_cast or []) if c)[:300],
+                description=(identification.description_uz or "").strip()[:600],
+                year=identification.year,
+            )
+        except Exception as exc:
+            logger.warning("Metadata saqlanmadi (%s): %s", code, exc)
 
     @staticmethod
     def _is_upcoming(identification: MovieIdentification) -> bool:
@@ -688,8 +707,6 @@ class MoviePipeline:
                 "",
             )
 
-            # Gemini kino lavhasini tasdiqlamasa yoki nom qaytarmasa,
-            # Asilmedia qidiruvini boshlamaymiz va adminlarga xabar beramiz.
             if not identification.is_movie_clip or not title:
                 error_text = "Gemini kino nomini aniqlay olmadi."
                 await self.db.update_job(
@@ -720,7 +737,6 @@ class MoviePipeline:
                 logger.info("Job #%s: Gemini could not identify a movie title.", job.id)
                 return
 
-            # Asilmedia qidiruvidan OLDIN guruhdagi xabarni kino nomiga almashtiramiz.
             await self._update_group_status(
                 job.group_chat_id,
                 status_message_id,
@@ -747,12 +763,10 @@ class MoviePipeline:
             asilmedia_payload = _asilmedia_payload(queries, results, fallback_url)
 
             threshold = self.settings.auto_match_threshold
-            # Faqat 100% aniq natija VA Gemini ishonchi yuqori bo'lsagina avtomatik yuklanadi.
             auto_ok = self.work_mode == "auto" and identification.confidence == "high" and not upcoming
             auto_candidates = exact_idx if auto_ok else []
             review_note: str | None = None
 
-            # Guruhdagi xabarni qidiruv natijasiga mos javob bilan yangilaymiz.
             await self._update_group_status(
                 job.group_chat_id,
                 status_message_id,
@@ -824,7 +838,6 @@ class MoviePipeline:
                     review_note = self._recommend_question(results, best, threshold)
 
             if review_note is None and results and not exact_idx:
-                # Hybrid rejimda ham: aynan o'sha kino topilmasa, tavsiyani yuklash-yuklamaslikni admin hal qiladi.
                 review_note = self._recommend_question(results, results[0].score, threshold)
 
             await self.db.update_job(
@@ -837,8 +850,6 @@ class MoviePipeline:
                 job.id, identification, results, fallback_url=fallback_url, note=review_note
             )
 
-            # Hybrid rejimida guruhdagi kino nomi haqidagi xabarni saqlab qolamiz:
-            # admin so‘rovni tasdiqlashi yoki qidiruvni davom ettirishi mumkin.
         except Exception as exc:
             logger.exception("Failed processing job #%s", job.id)
             await self.db.update_job(job.id, status="failed", error_message=str(exc))
@@ -1190,6 +1201,7 @@ class MoviePipeline:
                         source_url=source_url,
                         code=explicit_code,
                     )
+                    await self._save_movie_meta(movie_record.code, identification)
                     await self.db.increment_daily_asilmedia_count(len(saved_episodes))
                     for ep_num, msg_id in saved_episodes:
                         await self.db.add_movie_episode(
@@ -1228,6 +1240,7 @@ class MoviePipeline:
                         source_url=source_url,
                         code=explicit_code,
                     )
+                    await self._save_movie_meta(movie_record.code, identification)
                     await self.db.add_movie_episode(
                         movie_id=movie_record.id,
                         season=opts.season,
@@ -1238,8 +1251,6 @@ class MoviePipeline:
                     )
 
         channel_bot = self.channel_bot_username
-        # Lavhadan aniqlangan kino (job.group_message_id bor) bilan yuklangan kino aniq mos kelmasa,
-        # postda ochiq ravishda «bu tavsiya» deb yoziladi.
         is_recommendation = bool(
             selected_result is not None
             and job.group_message_id
@@ -1253,7 +1264,7 @@ class MoviePipeline:
                 f"Diqqat: bu lavhadagi «{_safe_title(identification)}» emas, "
                 "bizning tavsiyamiz holos."
             )
-            description = ""  # tavsif lavhadagi kinoniki, yuklangan kinoga mos emas
+            description = ""
         elif selected_result and not job.clip_file_id:
             display_title = display_site_title(selected_result.title)
         else:
@@ -1266,7 +1277,6 @@ class MoviePipeline:
             bot_username=channel_bot,
             notice=notice,
         )
-        # Kod bo'lmasa "?start=None" havolali tugma yaratmaymiz.
         reply_markup = build_channel_keyboard(movie_code, channel_bot) if movie_code else None
 
         if post_to_channel:
@@ -1384,7 +1394,6 @@ class MoviePipeline:
         await self.db.increment_daily_asilmedia_count(len(saved_episodes))
 
         first_msg_id = saved_episodes[0][2]
-        # Barcha qismlar BITTA kod ostida (public botning «Ko'p kino yuklash» rejimi).
         primary_code = await self._upload_series_to_public_bot(
             storage_message_ids=[mid for _, _, mid in saved_episodes],
             captions=[
@@ -1402,6 +1411,7 @@ class MoviePipeline:
             source_url=source_url,
             code=primary_code,
         )
+        await self._save_movie_meta(movie_record.code, identification)
         for season_n, ep_n, msg_id in saved_episodes:
             await self.db.add_movie_episode(
                 movie_id=movie_record.id,
