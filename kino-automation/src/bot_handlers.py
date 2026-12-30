@@ -36,6 +36,7 @@ from src.asilmedia_client import AsilmediaSearchResult
 from src.config import Settings
 from src.db import Database, MovieEpisodeRecord, MovieRecord
 from src.pipeline import (
+    MAX_BOT_API_DOWNLOAD_BYTES,
     MoviePipeline,
     build_admin_review_keyboard,
     build_admin_review_text,
@@ -371,13 +372,68 @@ def create_router(
             rows.append([InlineKeyboardButton(text="📢 Kanalimiz", url=channel_url)])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    async def _user_movie_search(message: Message, query: str) -> None:
-        matches = await db.search_movies(query, limit=8)
-        if not matches:
+    async def _deliver_asilmedia_result(message: Message, user_id: int, job_id: int, idx: int) -> None:
+        try:
+            movie = await pipeline.publish_from_job(job_id, result_index=idx, post_to_channel=False)
+        except Exception as exc:
+            if is_rate_limit_error(exc):
+                text = "⏳ Asilmedia boti hozir band. 1–2 daqiqadan so'ng qayta urinib ko'ring."
+            elif is_unavailable_error(exc):
+                text = "😔 Asilmedia boti bu kinoni bermadi."
+            else:
+                logger.exception("User delivery failed for job #%s", job_id)
+                text = "⚠️ Kinoni yuklashda xatolik yuz berdi."
+            await message.answer(text, reply_markup=await _info_keyboard(message.bot, None))
+            return
+        if movie is None:
             await message.answer(
-                "😔 Afsuski, bazada bunday kino topilmadi.",
+                "😔 Kinoni yuklab bo'lmadi.",
                 reply_markup=await _info_keyboard(message.bot, None),
             )
+            return
+        await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+        await message.answer(
+            "👇 Quyidagi havolalar:",
+            reply_markup=await _info_keyboard(message.bot, movie.code),
+        )
+
+    async def _asilmedia_user_search(message: Message, user_id: int, query: str) -> None:
+        await message.answer("🔍 Asilmediadan qidirilmoqda...")
+        try:
+            job_id, identification, results = await pipeline.create_manual_search_job(
+                admin_id=user_id,
+                movie_name=query,
+            )
+        except Exception:
+            logger.exception("User Asilmedia search failed for %r", query)
+            await message.answer("⚠️ Qidiruvda xatolik. Keyinroq urinib ko'ring.")
+            return
+        if not results:
+            await message.answer(
+                "😔 Afsuski, bu kino topilmadi.",
+                reply_markup=await _info_keyboard(message.bot, None),
+            )
+            return
+        exact = [i for i, r in enumerate(results) if pipeline._is_exact(identification, r)]
+        if exact:
+            await _deliver_asilmedia_result(message, user_id, job_id, exact[0])
+            return
+        rows = [
+            [InlineKeyboardButton(
+                text=f"🎬 {r.title[:48]}" + (f" ({r.year})" if r.year else ""),
+                callback_data=f"upick:{job_id}:{i}",
+            )]
+            for i, r in enumerate(results[:6])
+        ]
+        await message.answer(
+            "🔎 Aniq mos kino topilmadi. Variantni tanlang:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    async def _user_movie_search(message: Message, user_id: int, query: str) -> None:
+        matches = await db.search_movies(query, limit=8)
+        if not matches:
+            await _asilmedia_user_search(message, user_id, query)
             return
         if len(matches) == 1:
             movie = matches[0]
@@ -396,6 +452,39 @@ def create_router(
             "🔎 Topilgan kinolar:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows + info.inline_keyboard),
         )
+
+    async def _user_video_search(message: Message, user_id: int, file_id: str, file_size: int | None) -> None:
+        if file_size is not None and file_size > MAX_BOT_API_DOWNLOAD_BYTES:
+            await message.answer("⚠️ Video juda katta. Qisqaroq lavha yuboring yoki kino nomini yozing.")
+            return
+        await message.answer("🔍 Lavha tahlil qilinmoqda...")
+        temp_file = settings.temp_dir / f"user_clip_{user_id}_{message.message_id}.mp4"
+        try:
+            await message.bot.download(file=file_id, destination=temp_file)
+            identification = await pipeline.gemini.identify_movie(temp_file)
+        except Exception:
+            logger.exception("User video identification failed")
+            await message.answer("⚠️ Lavhani tahlil qilishda xatolik. Kino nomini yozib qidiring.")
+            return
+        finally:
+            if temp_file.exists():
+                try:
+                    temp_file.unlink()
+                except OSError:
+                    pass
+        title = next(
+            (
+                v.strip()
+                for v in (identification.title_uz, identification.title_en, identification.title_ru)
+                if v and v.strip()
+            ),
+            "",
+        )
+        if not identification.is_movie_clip or not title:
+            await message.answer("⚠️ Lavhadan kinoni aniqlab bo'lmadi. Kino nomini yozib qidiring.")
+            return
+        await message.answer(f"🎬 Aniqlandi: <b>{html.escape(title)}</b>")
+        await _user_movie_search(message, user_id, title)
 
     @router.message(F.chat.id == settings.discussion_group_id, F.video | F.animation | F.document)
     async def on_discussion_group_message(message: Message) -> None:
@@ -977,6 +1066,9 @@ def create_router(
     async def on_admin_private_video(message: Message) -> None:
         user_id = message.from_user.id if message.from_user else None
         if not await is_admin(user_id):
+            meta_user = _extract_video_meta(message)
+            if meta_user is not None and user_id is not None:
+                await _user_video_search(message, user_id, meta_user[0], meta_user[2])
             return
         assert user_id is not None
         meta = _extract_video_meta(message)
@@ -1013,6 +1105,22 @@ def create_router(
         )
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)
+
+    @router.callback_query(F.data.startswith("upick:"))
+    async def on_user_asilmedia_pick(callback: CallbackQuery) -> None:
+        user_id = callback.from_user.id if callback.from_user else None
+        try:
+            _, job_id_s, idx_s = (callback.data or "").split(":")
+            job_id, idx = int(job_id_s), int(idx_s)
+        except ValueError:
+            await callback.answer()
+            return
+        job = await db.get_job(job_id)
+        if job is None or user_id is None or job.group_chat_id != user_id or callback.message is None:
+            await callback.answer("Sessiya topilmadi. Qaytadan qidiring.", show_alert=True)
+            return
+        await callback.answer("Yuklanmoqda...")
+        await _deliver_asilmedia_result(callback.message, user_id, job_id, idx)
 
     @router.callback_query(F.data.startswith("ep:"))
     async def on_episode_callback(callback: CallbackQuery) -> None:
@@ -1257,7 +1365,7 @@ def create_router(
 
         if user_id is not None and user_id in pending_user_search:
             pending_user_search.discard(user_id)
-            await _user_movie_search(message, text)
+            await _user_movie_search(message, user_id, text)
             return
 
         # Multi-step /connect login flow
