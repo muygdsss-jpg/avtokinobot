@@ -103,6 +103,13 @@ def _extract_video_meta(message: Message) -> tuple[str, str, int | None] | None:
     return None
 
 
+def _public_bot_code_hint(settings: Settings, code: str) -> str | None:
+    """Bazada topilmagan kod uchun ommaviy kino botdagi deep link (t.me/<bot>?start=<KOD>)."""
+    if not settings.public_bot_username:
+        return None
+    return f"https://t.me/{settings.public_bot_username}?start={code}"
+
+
 async def _send_movie_or_episodes_to_user(
     message: Message,
     db: Database,
@@ -339,7 +346,7 @@ def create_router(
             reply_markup=ReplyKeyboardRemove(),
         )
 
-    @router.message(F.chat.id == settings.discussion_group_id)
+    @router.message(F.chat.id == settings.discussion_group_id, F.video | F.animation | F.document)
     async def on_discussion_group_message(message: Message) -> None:
         meta = _extract_video_meta(message)
         if meta is None:
@@ -356,6 +363,10 @@ def create_router(
         )
         if job is None:
             logger.info("Duplicate clip %s ignored.", file_unique_id)
+            try:
+                await message.reply("ℹ️ Bu lavha avval qayta ishlangan.")
+            except Exception:
+                pass
             return
 
         status_msg_id: int | None = None
@@ -363,7 +374,7 @@ def create_router(
             status_msg = await message.reply("🔍 <b>Ushbu videoning kinosi qidirilmoqda...</b>")
             status_msg_id = status_msg.message_id
         except Exception as exc:
-            logger.warning("Failed sending group acknowledgment reply: %s", exp)
+            logger.warning("Failed sending group acknowledgment reply: %s", exc)
 
         logger.info("Queued job #%s from discussion group msg %s", job.id, message.message_id)
         task = asyncio.create_task(
@@ -376,6 +387,26 @@ def create_router(
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)
 
+    @router.message(F.chat.id == settings.discussion_group_id, F.text.regexp(r"^\s*\d+\s*$"))
+    async def on_group_code_message(message: Message) -> None:
+        code = (message.text or "").strip()
+        movie = await db.get_movie_by_code(code)
+        if movie is None:
+            hint = _public_bot_code_hint(settings, code)
+            suffix = f"\nKino botda tekshiring: {hint}" if hint else ""
+            await message.reply(
+                f"⚠️ <code>{html.escape(code)}</code> kodli kino topilmadi.{suffix}",
+                disable_web_page_preview=True,
+            )
+            return
+        link = f"https://t.me/{settings.bot_username}?start={code}"
+        await message.reply(
+            f"🎬 <b>{html.escape(movie.title)}</b>\n"
+            f"🔢 Kodi: <code>{movie.code}</code>\n\n"
+            f"👉 Kinoni olish uchun havola:\n{link}",
+            disable_web_page_preview=True,
+        )
+
     @router.message(CommandStart(), F.chat.type == "private")
     async def on_start(message: Message) -> None:
         args = (message.text or "").split(maxsplit=1)
@@ -384,6 +415,14 @@ def create_router(
             movie = await db.get_movie_by_code(code)
             if movie is not None:
                 await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+                return
+            hint = _public_bot_code_hint(settings, code)
+            if hint:
+                await message.answer(
+                    f"⚠️ Bizning bazada <code>{html.escape(code)}</code> kodli kino topilmadi.\n"
+                    f"Kino botda tekshiring:\n{hint}",
+                    disable_web_page_preview=True,
+                )
                 return
             await message.answer("⚠️ Bunday kodli kino topilmadi.")
             return
@@ -762,7 +801,7 @@ def create_router(
             f"🎬 Bazadagi kinolar: <b>{stats['movies']}</b>\n"
             f"📥 Jami lavhalar: <b>{stats['jobs_total']}</b>\n"
             f"✅ Kanalga joylanganlar: <b>{stats['jobs_published']}</b>\n"
-            f"👥 Ulangan akkauntlar: <b>{pool_count} ta</b> (\~{pool_count * 12}/kun)\n"
+            f"👥 Ulangan akkauntlar: <b>{pool_count} ta</b> (~{pool_count * 12}/kun)\n"
             f"📅 Bugun jami olingan: <b>{daily_used}</b>\n"
             f"🔢 Keyingi kod: <code>{next_code}</code>\n"
             f"🤖 Versiya: <b>v{__version__}</b>"
@@ -1137,7 +1176,7 @@ def create_router(
             await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
             logger.exception("Admin action %s failed for job #%s", action, job_id)
             if callback.message:
-                await _reply_publish_error(callback.message, job_id, exp)
+                await _reply_publish_error(callback.message, job_id, exc)
 
     @router.callback_query(F.data.startswith("movie:"))
     async def on_movie_pick(callback: CallbackQuery) -> None:
@@ -1213,7 +1252,7 @@ def create_router(
                     except Exception:
                         pass
                     await _finalize_connect(message, user_id, state)
-                except Exception as exp:
+                except Exception as exc:
                     await message.answer(
                         f"❌ Parol noto'g'ri yoki xato: <code>{html.escape(str(exc))}</code>\nQaytadan kiriting yoki /cancel bosing."
                     )
@@ -1244,7 +1283,7 @@ def create_router(
                     )
                     keyboard = build_admin_review_keyboard(job_id, results)
                     await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
-                except Exception as exp:
+                except Exception as exc:
                     await message.answer(f"❌ Qayta qidirishda xatolik: <code>{html.escape(str(exc))}</code>")
                 return
 
@@ -1294,9 +1333,9 @@ def create_router(
                             f"🎬 {html.escape(movie.title)}\n"
                             f"🔢 Kod: <code>{movie.code}</code>"
                         )
-                except Exception as exp:
+                except Exception as exc:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await _reply_publish_error(message, job_id, exp)
+                    await _reply_publish_error(message, job_id, exc)
                 return
 
             if mode == "options":
@@ -1325,15 +1364,23 @@ def create_router(
                             f"🎬 {html.escape(movie.title)}\n"
                             f"🔢 Kod: <code>{movie.code}</code>"
                         )
-                except Exception as exp:
+                except Exception as exc:
                     await db.update_job(job_id, status="awaiting_approval", error_message=str(exc))
-                    await _reply_publish_error(message, job_id, exp)
+                    await _reply_publish_error(message, job_id, exc)
                 return
 
         if text.isdigit():
             movie = await db.get_movie_by_code(text)
             if movie is not None:
                 await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+                return
+            hint = _public_bot_code_hint(settings, text)
+            if hint:
+                await message.answer(
+                    f"⚠️ Bizning bazada <code>{html.escape(text)}</code> kodli kino topilmadi.\n"
+                    f"Kino botda tekshiring:\n{hint}",
+                    disable_web_page_preview=True,
+                )
                 return
 
         if user_id is not None and await is_admin(user_id):
