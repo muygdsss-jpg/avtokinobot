@@ -339,7 +339,7 @@ def create_router(
             reply_markup=ReplyKeyboardRemove(),
         )
 
-    @router.message(F.chat.id == settings.discussion_group_id)
+    @router.message(F.chat.id == settings.discussion_group_id, F.video | F.animation | F.document)
     async def on_discussion_group_message(message: Message) -> None:
         meta = _extract_video_meta(message)
         if meta is None:
@@ -356,6 +356,10 @@ def create_router(
         )
         if job is None:
             logger.info("Duplicate clip %s ignored.", file_unique_id)
+            try:
+                await message.reply("ℹ️ Bu lavha avval qayta ishlangan.")
+            except Exception:
+                pass
             return
 
         status_msg_id: int | None = None
