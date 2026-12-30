@@ -103,6 +103,13 @@ def _extract_video_meta(message: Message) -> tuple[str, str, int | None] | None:
     return None
 
 
+def _public_bot_code_hint(settings: Settings, code: str) -> str | None:
+    """Bazada topilmagan kod uchun ommaviy kino botdagi deep link (t.me/<bot>?start=<KOD>)."""
+    if not settings.public_bot_username:
+        return None
+    return f"https://t.me/{settings.public_bot_username}?start={code}"
+
+
 async def _send_movie_or_episodes_to_user(
     message: Message,
     db: Database,
@@ -385,7 +392,12 @@ def create_router(
         code = (message.text or "").strip()
         movie = await db.get_movie_by_code(code)
         if movie is None:
-            await message.reply(f"⚠️ <code>{html.escape(code)}</code> kodli kino topilmadi.")
+            hint = _public_bot_code_hint(settings, code)
+            suffix = f"\nKino botda tekshiring: {hint}" if hint else ""
+            await message.reply(
+                f"⚠️ <code>{html.escape(code)}</code> kodli kino topilmadi.{suffix}",
+                disable_web_page_preview=True,
+            )
             return
         link = f"https://t.me/{settings.bot_username}?start={code}"
         await message.reply(
@@ -403,6 +415,14 @@ def create_router(
             movie = await db.get_movie_by_code(code)
             if movie is not None:
                 await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+                return
+            hint = _public_bot_code_hint(settings, code)
+            if hint:
+                await message.answer(
+                    f"⚠️ Bizning bazada <code>{html.escape(code)}</code> kodli kino topilmadi.\n"
+                    f"Kino botda tekshiring:\n{hint}",
+                    disable_web_page_preview=True,
+                )
                 return
             await message.answer("⚠️ Bunday kodli kino topilmadi.")
             return
@@ -1353,6 +1373,14 @@ def create_router(
             movie = await db.get_movie_by_code(text)
             if movie is not None:
                 await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+                return
+            hint = _public_bot_code_hint(settings, text)
+            if hint:
+                await message.answer(
+                    f"⚠️ Bizning bazada <code>{html.escape(text)}</code> kodli kino topilmadi.\n"
+                    f"Kino botda tekshiring:\n{hint}",
+                    disable_web_page_preview=True,
+                )
                 return
 
         if user_id is not None and await is_admin(user_id):
