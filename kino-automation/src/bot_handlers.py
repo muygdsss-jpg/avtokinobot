@@ -358,15 +358,16 @@ def create_router(
             return None
 
     async def _info_keyboard(bot: Bot, movie_code: str | None) -> InlineKeyboardMarkup:
+        kino_bot = pipeline.channel_bot_username
         rows: list[list[InlineKeyboardButton]] = []
         if movie_code:
             rows.append([
                 InlineKeyboardButton(
-                    text="🔗 Kino uchun start link",
-                    url=f"https://t.me/{settings.bot_username}?start={movie_code}",
+                    text="🎬 Kinoni olish",
+                    url=f"https://t.me/{kino_bot}?start={movie_code}",
                 )
             ])
-        rows.append([InlineKeyboardButton(text="🤖 Botimiz", url=f"https://t.me/{settings.bot_username}")])
+        rows.append([InlineKeyboardButton(text="🤖 Kino botimiz", url=f"https://t.me/{kino_bot}")])
         channel_url = await _channel_url(bot)
         if channel_url:
             rows.append([InlineKeyboardButton(text="📢 Kanalimiz", url=channel_url)])
@@ -391,9 +392,10 @@ def create_router(
                 reply_markup=await _info_keyboard(message.bot, None),
             )
             return
-        await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
         await message.answer(
-            "👇 Quyidagi havolalar:",
+            f"✅ <b>{html.escape(movie.title)}</b> @{html.escape(pipeline.channel_bot_username)} ga yuklandi.\n"
+            f"🔢 Kodi: <code>{movie.code}</code>\n"
+            "Kinoni olish uchun quyidagi tugmani bosing.",
             reply_markup=await _info_keyboard(message.bot, movie.code),
         )
 
@@ -437,14 +439,17 @@ def create_router(
             return
         if len(matches) == 1:
             movie = matches[0]
-            await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
             await message.answer(
-                "👇 Quyidagi havolalar:",
+                f"🎬 <b>{html.escape(movie.title)}</b>\n🔢 Kodi: <code>{movie.code}</code>\n"
+                "Kinoni olish uchun quyidagi tugmani bosing.",
                 reply_markup=await _info_keyboard(message.bot, movie.code),
             )
             return
         rows = [
-            [InlineKeyboardButton(text=f"🎬 {m.title}", callback_data=f"movie:{m.code}")]
+            [InlineKeyboardButton(
+                text=f"🎬 {m.title[:48]}",
+                url=f"https://t.me/{pipeline.channel_bot_username}?start={m.code}",
+            )]
             for m in matches
         ]
         info = await _info_keyboard(message.bot, None)
@@ -534,7 +539,7 @@ def create_router(
         if movie is None:
             await message.reply(f"⚠️ <code>{html.escape(code)}</code> kodli kino topilmadi.")
             return
-        link = f"https://t.me/{settings.bot_username}?start={code}"
+        link = f"https://t.me/{pipeline.channel_bot_username}?start={code}"
         await message.reply(
             f"🎬 <b>{html.escape(movie.title)}</b>\n"
             f"🔢 Kodi: <code>{movie.code}</code>\n\n"
@@ -1562,6 +1567,9 @@ def create_router(
             await message.answer(caption, reply_markup=keyboard, disable_web_page_preview=True)
             return
 
+        if user_id is not None:
+            await _user_movie_search(message, user_id, text)
+            return
         matches = await db.search_movies(text, limit=8)
         if not matches:
             await message.answer("😔 Afsuski, bazada bunday kino topilmadi.")
