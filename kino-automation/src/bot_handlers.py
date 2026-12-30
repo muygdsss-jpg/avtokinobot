@@ -183,6 +183,8 @@ def create_router(
     router = Router()
     pending_admin_input: dict[int, tuple[str, int]] = {}
     pending_connect: dict[int, ConnectFlowState] = {}
+    pending_user_search: set[int] = set()
+    channel_url_cache: dict[str, str] = {}
     background_tasks: set[asyncio.Task[None]] = set()
 
     rec_store = RecommenderStore(settings.db_path)
@@ -339,6 +341,62 @@ def create_router(
             reply_markup=ReplyKeyboardRemove(),
         )
 
+    async def _channel_url(bot: Bot) -> str | None:
+        if "url" in channel_url_cache:
+            return channel_url_cache["url"]
+        try:
+            chat = await bot.get_chat(settings.target_channel_id)
+            if chat.username:
+                url = f"https://t.me/{chat.username}"
+            else:
+                url = chat.invite_link or await bot.export_chat_invite_link(chat.id)
+            channel_url_cache["url"] = url
+            return url
+        except Exception as exc:
+            logger.warning("Could not resolve channel link: %s", exc)
+            return None
+
+    async def _info_keyboard(bot: Bot, movie_code: str | None) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        if movie_code:
+            rows.append([
+                InlineKeyboardButton(
+                    text="🔗 Kino uchun start link",
+                    url=f"https://t.me/{settings.bot_username}?start={movie_code}",
+                )
+            ])
+        rows.append([InlineKeyboardButton(text="🤖 Botimiz", url=f"https://t.me/{settings.bot_username}")])
+        channel_url = await _channel_url(bot)
+        if channel_url:
+            rows.append([InlineKeyboardButton(text="📢 Kanalimiz", url=channel_url)])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _user_movie_search(message: Message, query: str) -> None:
+        matches = await db.search_movies(query, limit=8)
+        if not matches:
+            await message.answer(
+                "😔 Afsuski, bazada bunday kino topilmadi.",
+                reply_markup=await _info_keyboard(message.bot, None),
+            )
+            return
+        if len(matches) == 1:
+            movie = matches[0]
+            await _send_movie_or_episodes_to_user(message, db, movie, pipeline.channel_bot_username)
+            await message.answer(
+                "👇 Quyidagi havolalar:",
+                reply_markup=await _info_keyboard(message.bot, movie.code),
+            )
+            return
+        rows = [
+            [InlineKeyboardButton(text=f"🎬 {m.title}", callback_data=f"movie:{m.code}")]
+            for m in matches
+        ]
+        info = await _info_keyboard(message.bot, None)
+        await message.answer(
+            "🔎 Topilgan kinolar:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows + info.inline_keyboard),
+        )
+
     @router.message(F.chat.id == settings.discussion_group_id, F.video | F.animation | F.document)
     async def on_discussion_group_message(message: Message) -> None:
         meta = _extract_video_meta(message)
@@ -435,7 +493,7 @@ def create_router(
             return
 
         kb = ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="🎯 Kino tavsiya")]],
+            keyboard=[[KeyboardButton(text="🔍 Kino qidirish"), KeyboardButton(text="🎯 Kino tavsiya")]],
             resize_keyboard=True,
         )
         await message.answer(
@@ -445,7 +503,8 @@ def create_router(
             "2️⃣ Yoki shu yerga kino <b>kodini</b> (masalan: <code>1032</code>) yozib yuboring.\n"
             "3️⃣ Yoki kino <b>nomini</b> yozib bazadan qidiring.\n"
             "4️⃣ Serial bo'lsa, chiqqan tugmalar orqali kerakli <b>fasl va qismni</b> tanlang.\n"
-            "5️⃣ <b>🎯 Kino tavsiya</b> — didingizga mos film tanlab beramiz.\n\n"
+            "5️⃣ <b>🎯 Kino tavsiya</b> — didingizga mos film tanlab beramiz.\n"
+            "6️⃣ <b>🔍 Kino qidirish</b> — tugmani bosing va kino nomini yozing.\n\n"
             f"🤖 Bot versiyasi: <b>v{__version__}</b>",
             reply_markup=kb,
         )
@@ -466,7 +525,9 @@ def create_router(
             (user_id in pending_connect)
             or (user_id in pending_admin_input)
             or (user_id in rec_state)
+            or (user_id in pending_user_search)
         )
+        pending_user_search.discard(user_id)
         await _cleanup_connect(user_id)
         pending_admin_input.pop(user_id, None)
         rec_state.pop(user_id, None)
@@ -1182,6 +1243,21 @@ def create_router(
             if user_id is None:
                 return
             await _start_recommend_flow(message, user_id)
+            return
+
+        # Kino qidirish tugmasi
+        if text == "🔍 Kino qidirish":
+            if user_id is None:
+                return
+            pending_user_search.add(user_id)
+            await message.answer(
+                "🔍 Kino nomini yozing (masalan: <code>Mentalist</code>).\nBekor qilish: /cancel"
+            )
+            return
+
+        if user_id is not None and user_id in pending_user_search:
+            pending_user_search.discard(user_id)
+            await _user_movie_search(message, text)
             return
 
         # Multi-step /connect login flow
